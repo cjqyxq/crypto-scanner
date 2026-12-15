@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import httpx
 
-from paper_trader import PaperTrader
+from paper_trader import PaperTrader, TP1_QTY_PCT, TRAILING_ACTIVATE_PCT, TRAILING_CALLBACK_PCT
 
 BINANCE_FAPI = "https://fapi.binance.com"
 
@@ -403,14 +403,22 @@ def main() -> None:
         for h in hits:
             price_map.setdefault(h["symbol"], h["price"])
 
-        for cp in trader.check_positions(price_map):
+        for cp in trader.check_positions(price_map, funding_map):
             print(f"[模拟平仓] {cp['symbol']} {cp['direction']} 原因={cp['reason']} 盈亏={cp['pnl_usdt']:+.4f} USDT")
+            is_partial = cp.get("remaining_qty", 0) > 0
+            reason_label = {
+                "take_profit_1": "第一档止盈(部分平仓)",
+                "take_profit_2": "第二档止盈(全部平仓)",
+                "stop_loss": "止损平仓",
+            }.get(cp["reason"], cp["reason"])
             close_msg = (
-                f"🧾 <b>模拟平仓</b>：{cp['symbol']} {cp['direction']}\n"
+                f"🧾 <b>模拟{'部分' if is_partial else ''}平仓</b>：{cp['symbol']} {cp['direction']}\n"
                 f"• 入场 <code>{cp['entry_price']}</code> → 出场 <code>{cp['exit_price']}</code>\n"
-                f"• 盈亏：<b>{cp['pnl_usdt']:+.2f} USDT</b>（{cp['pnl_pct']:+.2f}%）\n"
-                f"• 原因：{cp['reason']}"
+                f"• 本笔盈亏：<b>{cp['pnl_usdt']:+.2f} USDT</b>（{cp['pnl_pct']:+.2f}%）\n"
+                f"• 原因：{reason_label}"
             )
+            if is_partial:
+                close_msg += f"\n• 剩余仓位：{cp['remaining_qty']:.4f}（已移至保本）"
             send_telegram(tg_client, close_msg)
 
         # 2) 发送提醒（始终发送，不受持仓限制影响）
@@ -447,6 +455,8 @@ def main() -> None:
                 price=hit["price"],
                 group_name=hit["group_label"],
                 client=tg_client,
+                regime=hit["regime"],
+                funding_pct=hit["funding_pct"],
             )
             if opened:
                 print(f"[模拟开仓] {opened.symbol} {opened.direction} @ {opened.entry_price} 杠杆x{opened.leverage}")
@@ -455,7 +465,9 @@ def main() -> None:
                     f"• 入场价：<code>{opened.entry_price}</code>\n"
                     f"• 杠杆：x{opened.leverage}（该币种最大可用）\n"
                     f"• 名义价值：${opened.notional:.2f}\n"
-                    f"• 止损：<code>{opened.stop_loss:.6g}</code> / 止盈：<code>{opened.take_profit:.6g}</code>"
+                    f"• 第一档止盈：<code>{opened.tp1_price:.6g}</code>（平 {int(TP1_QTY_PCT*100)}%）\n"
+                    f"• 最终止盈：<code>{opened.take_profit:.6g}</code> / 止损：<code>{opened.stop_loss:.6g}</code>\n"
+                    f"• 移动止损：浮盈 ≥{TRAILING_ACTIVATE_PCT:.1f}% 激活，回撤 {TRAILING_CALLBACK_PCT:.1f}%"
                 )
                 send_telegram(tg_client, open_msg)
 

@@ -67,8 +67,13 @@ cp .env.example .env     # Linux/macOS
 | `INITIAL_BALANCE` | 模拟初始资金（USDT） | `500` |
 | `POSITION_SIZE_PCT` | 每笔使用余额比例 | `0.10` |
 | `FALLBACK_LEVERAGE` | 查询失败时的备用杠杆 | `5` |
-| `STOP_LOSS_PCT` | 价格反向止损百分比 | `2.0` |
-| `TAKE_PROFIT_PCT` | 价格顺向止盈百分比 | `4.0` |
+| `DEFAULT_SL_PCT` | 固定止损（价格反向百分比，兜底） | `2.0` |
+| `TP1_QTY_PCT` | 第一档止盈平掉仓位比例 | `0.50` |
+| `TRAILING_ACTIVATE_PCT` | 移动止损激活的浮盈阈值 | `2.0` |
+| `TRAILING_CALLBACK_PCT` | 移动止损回撤幅度 | `1.0` |
+| `ENABLE_TRAILING` | 启用移动止损 | `true` |
+| `ENABLE_PARTIAL_TP` | 启用分批止盈 | `true` |
+| `ENABLE_FUNDING_PNL` | 计入资金费率估算 | `true` |
 
 ### 4. 运行扫描
 
@@ -98,7 +103,11 @@ $env:SCAN_MODE="dump"; python scanner.py
 - **方向映射**：急涨 `PUMP → 做多 (LONG)`，急跌 `DUMP → 做空 (SHORT)`
 - **保证金**：`当前余额 × POSITION_SIZE_PCT`
 - **名义价值**：保证金 × 该币种最大可用杠杆
-- **止盈/止损**：价格顺向 `TAKE_PROFIT_PCT` 自动平仓盈利；价格反向 `STOP_LOSS_PCT` 自动平仓止损
+- **盈亏计算**：`平仓数量 × 价差`，天然包含杠杆放大效应，与实盘一致
+- **动态止盈**：按信号强度自动调整止盈幅度（强信号 `3%/7%`，中性 `2%/4%`，弱信号 `1.5%/2.5%`）
+- **分批止盈**：第一档止盈达成后平掉 50% 仓位并将止损移至成本价（保本），剩余仓位继续持有
+- **移动止损**：浮盈达到 `TRAILING_ACTIVATE_PCT` 后激活，随价格有利方向收紧止损（只收紧不放宽），锁住趋势利润
+- **资金费率**：持仓期间按当前资金费率估算收支并计入盈亏（仅供参考）
 - **单持仓限制**：已有未平仓持仓时，不再开新仓，但提醒照常推送
 - **统计**：每次运行结束打印余额、总盈亏、已平仓笔数、胜负、胜率、最大回撤、当前持仓数
 

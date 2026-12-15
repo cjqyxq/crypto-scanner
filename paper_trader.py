@@ -1,14 +1,16 @@
-"""500 USDT 模拟交易跟踪器（Paper Trading）。
+"""500 USDT 模拟交易跟踪器（Paper Trading，增强版）。
 
-- 初始资金、每笔仓位比例、止盈止损均可通过环境变量配置。
-- 杠杆按当前币种在 Binance U本位永续上的最大可用杠杆下单（通过 leverageBracket 接口动态获取并缓存）。
-- 信号方向映射：PUMP -> 做多(LONG)，DUMP -> 做空(SHORT)。
-- 持仓触及止盈/止损时自动平仓，并累计余额与历史交易。
-- 所有状态持久化到本地 JSON 文件，支持跨运行跟踪。
+增强功能：
+- 修复盈亏计算：pnl = 数量 × 价差（天然带杠杆放大，与实盘一致）。
+- 动态止盈：按信号强度（强 / 中性 / 弱）设置不同止盈幅度。
+- 分批止盈：第一档达成后平掉一半仓位，止损移至成本价（保本）。
+- 移动止损：浮盈达标后激活，随价格有利方向收紧止损，只收紧不放宽。
+- 资金费率：持仓期间按当前资金费率估算收支并计入盈亏（仅供参考）。
+- 同一时间全局仅允许一个未平仓持仓；其它币种机会仍会提醒，但不开新仓。
 """
 import json
 import os
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -19,9 +21,29 @@ BINANCE_FAPI = "https://fapi.binance.com"
 INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "500"))
 POSITION_SIZE_PCT = float(os.getenv("POSITION_SIZE_PCT", "0.10"))  # 每笔使用余额的 10%
 FALLBACK_LEVERAGE = int(os.getenv("FALLBACK_LEVERAGE", "5"))      # 查询失败时的备用杠杆
-STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "2.0"))          # 价格反向 2% 止损
-TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "4.0"))      # 价格顺向 4% 止盈
 STATE_FILE = os.getenv("PAPER_STATE_FILE", "paper_state.json")
+
+# ---- 止盈 / 止损参数（百分比，可通过环境变量覆盖） ----
+# 强 / 中性 / 弱 信号的二档止盈（第一档，第二档）
+TP_STRONG = (3.0, 7.0)
+TP_NEUTRAL = (2.0, 4.0)
+TP_WEAK = (1.5, 2.5)
+# 分批止盈第一档平掉的仓位比例
+TP1_QTY_PCT = float(os.getenv("TP1_QTY_PCT", "0.50"))
+# 移动止损：激活浮盈阈值、回撤回吐阈值
+TRAILING_ACTIVATE_PCT = float(os.getenv("TRAILING_ACTIVATE_PCT", "2.0"))
+TRAILING_CALLBACK_PCT = float(os.getenv("TRAILING_CALLBACK_PCT", "1.0"))
+# 固定止损（若未被移动止损覆盖，作为兜底）
+DEFAULT_SL_PCT = float(os.getenv("DEFAULT_SL_PCT", "2.0"))
+
+
+def _parse_bool_env(key: str, default: str = "true") -> bool:
+    return os.getenv(key, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+ENABLE_TRAILING = _parse_bool_env("ENABLE_TRAILING", "true")
+ENABLE_PARTIAL_TP = _parse_bool_env("ENABLE_PARTIAL_TP", "true")
+ENABLE_FUNDING_PNL = _parse_bool_env("ENABLE_FUNDING_PNL", "true")
 
 
 @dataclass
@@ -32,9 +54,10 @@ class Position:
     entry_time: str
     quantity: float
     notional: float         # 名义价值（含杠杆）
-    leverage: int           # 实际使用的杠杆（该币种最大可用杠杆）
+    leverage: int
     stop_loss: float
-    take_profit: float
+    take_profit: float      # 第二档止盈价（最终止盈）
+    tp1_price: float        # 第一档止盈价
     group_name: str = ""
     status: str = "OPEN"
     exit_price: Optional[float] = None
@@ -42,6 +65,19 @@ class Position:
     pnl_usdt: Optional[float] = None
     pnl_pct: Optional[float] = None
     close_reason: Optional[str] = None
+
+    # 分批止盈与移动止损状态
+    remaining_qty: Optional[float] = None
+    tp1_done: bool = False
+    trailing_active: bool = False
+    trailing_price: Optional[float] = None
+
+    # 资金费率
+    entry_funding_pct: Optional[float] = None
+
+    def __post_init__(self):
+        if self.remaining_qty is None:
+            self.remaining_qty = self.quantity
 
 
 class PaperTrader:
@@ -77,6 +113,15 @@ class PaperTrader:
     def _utc_now() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
+    @staticmethod
+    def _holding_hours(entry_time: str) -> float:
+        try:
+            entry_dt = datetime.strptime(entry_time, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+            now = datetime.now(timezone.utc)
+            return max((now - entry_dt).total_seconds() / 3600.0, 0.0)
+        except Exception:
+            return 0.0
+
     def fetch_max_leverage(self, client: httpx.Client, symbol: str) -> int:
         """从 Binance leverageBracket 接口获取该币种最大可用杠杆，失败则回退到 FALLBACK_LEVERAGE。"""
         if symbol in self.leverage_cache:
@@ -97,11 +142,31 @@ class PaperTrader:
         self.leverage_cache[symbol] = FALLBACK_LEVERAGE
         return FALLBACK_LEVERAGE
 
-    def has_open_position(self, symbol: str) -> bool:
-        return any(
-            p["symbol"] == symbol and p["status"] == "OPEN"
-            for p in self.state["positions"]
-        )
+    @staticmethod
+    def _signal_strength(regime: Optional[str], direction: str) -> str:
+        """根据盘面判别文本推断信号强度。"""
+        if not regime:
+            return "neutral"
+        text = regime.lower()
+        has_oi_up = "oi明显上升" in text
+        has_vol_surge = "放量" in text
+        has_flat = "变化平缓" in text or "量能一般" in text and "量比" in text
+
+        # 强信号：OI 明显变化 且 放量
+        if has_oi_up and has_vol_surge:
+            return "strong"
+        # 弱信号：OI 变化平缓
+        if has_flat and "明显" not in text:
+            return "weak"
+        return "neutral"
+
+    @classmethod
+    def _tp_levels(cls, strength: str) -> tuple[float, float]:
+        if strength == "strong":
+            return TP_STRONG
+        if strength == "weak":
+            return TP_WEAK
+        return TP_NEUTRAL
 
     def has_any_open_position(self) -> bool:
         """全局是否已有任一未平仓持仓（同一时间只允许一个持仓）。"""
@@ -114,10 +179,12 @@ class PaperTrader:
         price: float,
         group_name: str = "",
         client: Optional[httpx.Client] = None,
+        regime: Optional[str] = None,
+        funding_pct: Optional[float] = None,
     ) -> Optional[Position]:
-        """记录一笔模拟开仓。若已有任一未平仓持仓（同一时间只允许一个持仓）则跳过，返回 None。
+        """记录一笔模拟开仓。若已有任一未平仓持仓则跳过，返回 None。
 
-        注意：提醒逻辑不受影响，其它币种机会仍会推送提醒，但在当前持仓平仓前不开新仓。
+        提醒逻辑不受影响：其它币种机会仍会推送提醒，但在当前持仓平仓前不开新仓。
         杠杆使用该币种在 Binance 上的最大可用杠杆（通过 leverageBracket 查询）。
         """
         if price <= 0 or self.has_any_open_position():
@@ -134,14 +201,18 @@ class PaperTrader:
         notional = margin * leverage
         quantity = notional / price
 
-        if direction == "PUMP":
-            trade_dir = "LONG"
-            stop_loss = price * (1 - STOP_LOSS_PCT / 100.0)
-            take_profit = price * (1 + TAKE_PROFIT_PCT / 100.0)
-        else:  # DUMP
-            trade_dir = "SHORT"
-            stop_loss = price * (1 + STOP_LOSS_PCT / 100.0)
-            take_profit = price * (1 - TAKE_PROFIT_PCT / 100.0)
+        trade_dir = "LONG" if direction == "PUMP" else "SHORT"
+        strength = self._signal_strength(regime, trade_dir)
+        tp1_pct, tp2_pct = self._tp_levels(strength)
+
+        if trade_dir == "LONG":
+            stop_loss = price * (1 - DEFAULT_SL_PCT / 100.0)
+            tp1_price = price * (1 + tp1_pct / 100.0)
+            take_profit = price * (1 + tp2_pct / 100.0)
+        else:
+            stop_loss = price * (1 + DEFAULT_SL_PCT / 100.0)
+            tp1_price = price * (1 - tp1_pct / 100.0)
+            take_profit = price * (1 - tp2_pct / 100.0)
 
         pos = Position(
             symbol=symbol,
@@ -153,85 +224,216 @@ class PaperTrader:
             leverage=leverage,
             stop_loss=stop_loss,
             take_profit=take_profit,
+            tp1_price=tp1_price,
             group_name=group_name,
             status="OPEN",
+            entry_funding_pct=funding_pct,
         )
         self.state["positions"].append(asdict(pos))
         self.save()
         return pos
 
-    def check_positions(self, price_map: dict[str, float]) -> list[dict]:
-        """检查所有持仓，触及止盈/止损则平仓。返回本次平仓记录列表。"""
+    # ------------------------------------------------------------------ #
+    # 平仓逻辑
+    # ------------------------------------------------------------------ #
+    def check_positions(
+        self,
+        price_map: dict[str, float],
+        funding_map: Optional[dict[str, float]] = None,
+    ) -> list[dict]:
+        """检查所有持仓，处理移动止损、分批止盈、最终止损/止盈。
+
+        返回本次平仓记录列表（含部分平仓）。
+        """
+        if funding_map is None:
+            funding_map = {}
+        now_str = self._utc_now()
+
         closed: list[dict] = []
         remaining: list[dict] = []
 
-        for pos in self.state["positions"]:
-            if pos["status"] != "OPEN":
-                remaining.append(pos)
+        for raw in self.state["positions"]:
+            pos = Position(**raw)
+            if pos.status != "OPEN":
+                remaining.append(raw)
                 continue
 
-            price = price_map.get(pos["symbol"])
+            price = price_map.get(pos.symbol)
             if price is None or price <= 0:
-                remaining.append(pos)
+                remaining.append(raw)
                 continue
 
-            direction = pos["direction"]
-            sl = pos["stop_loss"]
-            tp = pos["take_profit"]
-            exit_price: Optional[float] = None
-            reason: Optional[str] = None
+            # 1) 移动止损：更新 stop_loss / trailing_price
+            self._apply_trailing(pos, price)
 
-            if direction == "LONG":
-                if price <= sl:
-                    exit_price, reason = sl, "stop_loss"
-                elif price >= tp:
-                    exit_price, reason = tp, "take_profit"
-            else:  # SHORT
-                if price >= sl:
-                    exit_price, reason = sl, "stop_loss"
-                elif price <= tp:
-                    exit_price, reason = tp, "take_profit"
+            # 2) 分批止盈第一档
+            if ENABLE_PARTIAL_TP and not pos.tp1_done and pos.remaining_qty > 0:
+                tp1_hit = self._tp1_hit(pos, price)
+                if tp1_hit:
+                    closed_rec = self._close_partial(pos, price, now_str, reason="take_profit_1")
+                    if closed_rec:
+                        closed.append(closed_rec)
+                    # 若全部平完，remaining_qty 为 0，跳过后续逻辑
+                    if pos.remaining_qty <= 0:
+                        remaining.append(asdict(pos))
+                        continue
 
-            if exit_price is not None:
-                self._close_position(pos, exit_price, reason)
-                closed.append({
-                    "symbol": pos["symbol"],
-                    "direction": direction,
-                    "entry_price": pos["entry_price"],
-                    "exit_price": exit_price,
-                    "pnl_usdt": pos["pnl_usdt"],
-                    "pnl_pct": pos["pnl_pct"],
-                    "reason": reason,
-                })
-            else:
-                remaining.append(pos)
+            # 3) 最终止损 / 最终止盈（针对剩余仓位）
+            if pos.remaining_qty > 0:
+                final_reason = self._final_exit_reason(pos, price)
+                if final_reason:
+                    closed_rec = self._close_full(pos, price, now_str, reason=final_reason,
+                                                  funding_map=funding_map)
+                    if closed_rec:
+                        closed.append(closed_rec)
+                    continue  # 已平仓，不入 remaining
+
+            # 未触发平仓，保留（可能已更新 stop_loss）
+            remaining.append(asdict(pos))
 
         self.state["positions"] = remaining
         if closed:
             self.save()
         return closed
 
-    def _close_position(self, pos: dict, exit_price: float, reason: str) -> None:
-        entry = pos["entry_price"]
-        direction = pos["direction"]
-        if direction == "LONG":
-            pnl_pct = ((exit_price - entry) / entry) * 100.0
+    def _apply_trailing(self, pos: Position, price: float) -> None:
+        """根据当前价格更新移动止损（只收紧，不放宽）。"""
+        if not ENABLE_TRAILING:
+            return
+
+        # 当前浮盈百分比（对已持仓方向）
+        if pos.direction == "LONG":
+            float_pct = ((price - pos.entry_price) / pos.entry_price) * 100.0
         else:
-            pnl_pct = ((entry - exit_price) / entry) * 100.0
+            float_pct = ((pos.entry_price - price) / pos.entry_price) * 100.0
 
-        margin = pos["notional"] / pos["leverage"]
-        pnl_usdt = margin * (pnl_pct / 100.0)
+        if float_pct >= TRAILING_ACTIVATE_PCT and not pos.trailing_active:
+            pos.trailing_active = True
+            if pos.direction == "LONG":
+                pos.trailing_price = price * (1 - TRAILING_CALLBACK_PCT / 100.0)
+            else:
+                pos.trailing_price = price * (1 + TRAILING_CALLBACK_PCT / 100.0)
+            # 激活移动止损时，若止损尚未移至成本价且未做过 tp1，可先不动；由 tp1 处理保本
+            return
 
-        pos["status"] = "CLOSED"
-        pos["exit_price"] = exit_price
-        pos["exit_time"] = self._utc_now()
-        pos["pnl_usdt"] = round(pnl_usdt, 4)
-        pos["pnl_pct"] = round(pnl_pct, 4)
-        pos["close_reason"] = reason
+        if pos.trailing_active and pos.trailing_price is not None:
+            if pos.direction == "LONG":
+                candidate = price * (1 - TRAILING_CALLBACK_PCT / 100.0)
+                # 只上移止损（更高），不放宽
+                if candidate > pos.stop_loss:
+                    pos.stop_loss = candidate
+            else:
+                candidate = price * (1 + TRAILING_CALLBACK_PCT / 100.0)
+                if candidate < pos.stop_loss:
+                    pos.stop_loss = candidate
+
+    def _tp1_hit(self, pos: Position, price: float) -> bool:
+        if pos.direction == "LONG":
+            return price >= pos.tp1_price
+        return price <= pos.tp1_price
+
+    def _final_exit_reason(self, pos: Position, price: float) -> Optional[str]:
+        if pos.direction == "LONG":
+            if price <= pos.stop_loss:
+                return "stop_loss"
+            if price >= pos.take_profit:
+                return "take_profit_2"
+        else:
+            if price >= pos.stop_loss:
+                return "stop_loss"
+            if price <= pos.take_profit:
+                return "take_profit_2"
+        return None
+
+    # ------------------------------------------------------------------ #
+    # 执行平仓（部分 / 全部）
+    # ------------------------------------------------------------------ #
+    def _close_partial(self, pos: Position, price: float, now_str: str,
+                       reason: str) -> Optional[dict]:
+        """平掉一部分仓位（默认 50%），不结束整个持仓。"""
+        close_qty = pos.remaining_qty * TP1_QTY_PCT
+        if close_qty <= 0:
+            return None
+
+        pnl_usdt = self._pnl_usdt(pos, close_qty, price)
+        pos.remaining_qty -= close_qty
+        pos.tp1_done = True
+
+        # 第一档止盈后，将止损移至成本价（保本），除非移动止损已更紧
+        be_price = pos.entry_price
+        if pos.direction == "LONG":
+            if not pos.trailing_active or be_price > pos.stop_loss:
+                pos.stop_loss = be_price
+        else:
+            if not pos.trailing_active or be_price < pos.stop_loss:
+                pos.stop_loss = be_price
+
+        # 累计余额（部分平仓的盈亏）
+        self.state["balance"] = round(self.state["balance"] + pnl_usdt, 4)
+
+        return {
+            "symbol": pos.symbol,
+            "direction": pos.direction,
+            "exit_price": round(price, 8),
+            "pnl_usdt": round(pnl_usdt, 4),
+            "pnl_pct": round((pnl_usdt / (pos.entry_price * close_qty)) * 100, 4) if pos.entry_price > 0 else 0.0,
+            "qty_closed": round(close_qty, 6),
+            "remaining_qty": round(pos.remaining_qty, 6),
+            "reason": reason,
+            "entry_price": pos.entry_price,
+            "group_name": pos.group_name,
+        }
+
+    def _close_full(self, pos: Position, price: float, now_str: str, reason: str,
+                    funding_map: dict[str, float]) -> Optional[dict]:
+        """全部平仓剩余仓位，计入资金费估算并记录历史。"""
+        if pos.remaining_qty <= 0:
+            return None
+
+        pnl_usdt = self._pnl_usdt(pos, pos.remaining_qty, price)
+
+        # 资金费率估算（仅做参考）
+        if ENABLE_FUNDING_PNL and pos.entry_funding_pct is not None:
+            funding_exit = funding_map.get(pos.symbol)
+            if funding_exit is not None:
+                hours = self._holding_hours(pos.entry_time)
+                # 负费率下做空收费用（正收益），做多付费用；反之亦然
+                sign = -1.0 if pos.direction == "SHORT" else 1.0
+                funding_pnl = pos.remaining_qty * pos.entry_price * sign * funding_exit * (hours / 8.0)
+                pnl_usdt += funding_pnl
+
+        pos.status = "CLOSED"
+        pos.exit_price = price
+        pos.exit_time = now_str
+        pos.pnl_usdt = round(pnl_usdt, 4)
+        pos.pnl_pct = round((pnl_usdt / (pos.entry_price * pos.quantity)) * 100, 4) if pos.entry_price > 0 else 0.0
+        pos.close_reason = reason
 
         self.state["balance"] = round(self.state["balance"] + pnl_usdt, 4)
-        self.state["history"].append(pos)
+        self.state["history"].append(asdict(pos))
 
+        return {
+            "symbol": pos.symbol,
+            "direction": pos.direction,
+            "entry_price": pos.entry_price,
+            "exit_price": round(price, 8),
+            "pnl_usdt": round(pnl_usdt, 4),
+            "pnl_pct": pos.pnl_pct,
+            "qty_closed": round(pos.remaining_qty, 6),
+            "remaining_qty": 0,
+            "reason": reason,
+            "group_name": pos.group_name,
+        }
+
+    def _pnl_usdt(self, pos: Position, qty: float, price: float) -> float:
+        """真实盈亏 = 平仓数量 × 价差（天然带杠杆，因为 quantity = notional / entry_price）。"""
+        if pos.direction == "LONG":
+            return qty * (price - pos.entry_price)
+        return qty * (pos.entry_price - price)
+
+    # ------------------------------------------------------------------ #
+    # 统计
+    # ------------------------------------------------------------------ #
     def get_stats(self) -> dict:
         history = self.state.get("history", [])
         open_count = len([p for p in self.state.get("positions", []) if p["status"] == "OPEN"])
@@ -252,7 +454,8 @@ class PaperTrader:
             }
 
         pnls = [h.get("pnl_usdt", 0.0) for h in history]
-        total_pnl = round(sum(pnls), 4)
+        # 总盈亏以账户余额差为准（余额已包含分批止盈的部分平仓盈亏）
+        total_pnl = round(self.state["balance"] - initial, 4)
         winning = sum(1 for x in pnls if x > 0)
         losing = sum(1 for x in pnls if x < 0)
         win_rate = round(winning / len(pnls) * 100, 2)
