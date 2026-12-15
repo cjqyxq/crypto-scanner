@@ -1,0 +1,118 @@
+# crypto-scanner
+
+Binance USDT 永续合约双向急涨 / 急跌扫描器（带 500 USDT 模拟交易跟踪）。
+
+## 功能特性
+
+- **双向监控**：支持急涨（PUMP）和急跌（DUMP）双引擎，通过环境变量 `SCAN_MODE` 切换（`both` / `pump` / `dump`）
+- **双分组差异化阈值**：`MAJOR`（主流币组）与 `HIGH_VOL`（高波动/山寨组）分别设置独立的涨跌幅、OI 变化、量比阈值和冷却时间
+- **冷却去重与二次突破**：相同方向 + 分组 + 币种在冷却期内不重复提醒；价格再突破 `re_alert_pct` 后会再次告警
+- **OI + 资金费率盘面判别**：基于持仓量（OI）变化方向和资金费率，自动识别逼空延续、多空增仓博弈、止损回补、轧空风险等结构
+- **Telegram HTML 通知**：配置 `TG_BOT_TOKEN` / `TG_CHAT_ID` 后推送异动提醒、模拟开仓与平仓消息；未配置则直接打印到控制台
+- **500 USDT 模拟交易跟踪**（Paper Trading）：自动记录开仓、止盈/止损平仓、余额盈亏、胜率与最大回撤，状态持久化到本地 JSON
+- **单持仓限制**：同一时间全局仅允许一个未平仓持仓，其它币种机会仍会提醒，但不开新仓
+- **动态最大杠杆**：开仓时通过 Binance `leverageBracket` 接口查询该币种最大可用杠杆（查询失败回退到备用杠杆）
+
+## 项目结构
+
+```
+crypto-scanner/
+├── scanner.py            # 主扫描脚本（扫描、告警、集成模拟交易）
+├── paper_trader.py       # 500 USDT 模拟交易跟踪器（开仓/平仓/统计）
+├── load_env.py           # 轻量 .env 加载器（无需额外依赖）
+├── requirements.txt      # Python 依赖（httpx）
+├── .env.example          # 配置模板（复制为 .env 后填写真实值）
+├── .gitignore            # 排除 .env、运行时状态文件等
+└── README.md             # 本说明文件
+```
+
+运行时会在同目录下生成以下文件（已 `.gitignore` 排除，不会提交）：
+- `.env` —— 你的 Telegram 凭证与运行配置（**勿提交到 GitHub**）
+- `alert_state.json` —— 告警冷却状态
+- `paper_state.json` —— 模拟交易账户状态
+
+## 快速开始
+
+### 1. 克隆仓库
+
+```bash
+git clone https://github.com/cjqyxq/crypto-scanner.git
+cd crypto-scanner
+```
+
+### 2. 安装依赖
+
+```bash
+pip install -r requirements.txt
+```
+
+### 3. 配置环境变量
+
+复制模板并填写你的真实值：
+
+```bash
+copy .env.example .env   # Windows PowerShell
+# 或
+cp .env.example .env     # Linux/macOS
+```
+
+编辑 `.env`，至少填写：
+
+| 变量 | 说明 | 示例 |
+|------|------|------|
+| `TG_BOT_TOKEN` | Telegram Bot Token（可选，不填则仅打印控制台） | `123456:ABC-DEF...` |
+| `TG_CHAT_ID` | Telegram Chat ID（可选） | `987654321` |
+| `SCAN_MODE` | 扫描模式：`both` / `pump` / `dump` | `both` |
+| `MAX_WORKERS` | 并发线程数 | `8` |
+| `INITIAL_BALANCE` | 模拟初始资金（USDT） | `500` |
+| `POSITION_SIZE_PCT` | 每笔使用余额比例 | `0.10` |
+| `FALLBACK_LEVERAGE` | 查询失败时的备用杠杆 | `5` |
+| `STOP_LOSS_PCT` | 价格反向止损百分比 | `2.0` |
+| `TAKE_PROFIT_PCT` | 价格顺向止盈百分比 | `4.0` |
+
+### 4. 运行扫描
+
+```bash
+python scanner.py
+```
+
+示例用法：
+
+```powershell
+# 双向扫描（默认）
+python scanner.py
+
+# 仅扫描急涨
+$env:SCAN_MODE="pump"; python scanner.py
+
+# 仅扫描急跌
+$env:SCAN_MODE="dump"; python scanner.py
+```
+
+建议配合计划任务（如每 5 分钟一次）定期运行，以实现持续监控与自动平仓检查。
+
+## 模拟交易说明
+
+扫描到触发阈值的信号时，会自动尝试记录一笔模拟单：
+
+- **方向映射**：急涨 `PUMP → 做多 (LONG)`，急跌 `DUMP → 做空 (SHORT)`
+- **保证金**：`当前余额 × POSITION_SIZE_PCT`
+- **名义价值**：保证金 × 该币种最大可用杠杆
+- **止盈/止损**：价格顺向 `TAKE_PROFIT_PCT` 自动平仓盈利；价格反向 `STOP_LOSS_PCT` 自动平仓止损
+- **单持仓限制**：已有未平仓持仓时，不再开新仓，但提醒照常推送
+- **统计**：每次运行结束打印余额、总盈亏、已平仓笔数、胜负、胜率、最大回撤、当前持仓数
+
+模拟账户状态持久化到 `paper_state.json`，支持跨运行累计统计。
+
+## 安全提醒
+
+- `.env` 包含 Telegram Bot Token 等敏感信息，已列入 `.gitignore`，**绝不要提交到 GitHub 或公开分享**
+- 若 Token 不慎泄露，请在 @BotFather 处 `/revoke` 撤销并重新生成
+
+## 免责声明
+
+本项目仅供学习和模拟交易跟踪使用，不构成任何投资建议。加密货币交易风险极高，模拟结果不代表真实交易表现，使用者需自行承担所有风险。
+
+## License
+
+MIT License
