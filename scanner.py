@@ -41,6 +41,21 @@ TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
 
 
+def _env_bool(key: str, default: str = "true") -> bool:
+    return os.getenv(key, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+# ---- 开仓过滤与止损增强 ----
+STRONG_ONLY = _env_bool("STRONG_ONLY", "true")             # 仅对强信号开仓
+STRONG_VOL_RATIO = float(os.getenv("STRONG_VOL_RATIO", "1.5"))  # 强信号放量阈值
+OVERHEAT_PCT = float(os.getenv("OVERHEAT_PCT", "12.0"))    # 短期波动超过此值不再追
+TREND_FILTER = _env_bool("TREND_FILTER", "true")           # 顺势过滤（结合 1h 趋势）
+TREND_EMA_PERIOD = int(os.getenv("TREND_EMA_PERIOD", "20"))
+ATR_SL_MULT = float(os.getenv("ATR_SL_MULT", "1.5"))       # 止损 = ATR × 倍数
+SL_MIN_PCT = float(os.getenv("SL_MIN_PCT", "1.5"))         # 止损百分比下限
+SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "5.0"))         # 止损百分比上限
+
+
 @dataclass(frozen=True)
 class GroupConfig:
     name: str
@@ -165,6 +180,34 @@ def fetch_prices(client: httpx.Client, symbols: set[str]) -> dict[str, float]:
     return prices
 
 
+def fetch_trend(client: httpx.Client, symbol: str) -> str:
+    """用 1h K 线的 EMA 判断大周期趋势方向，返回 'up' / 'down'。失败默认 'up' 以放行。"""
+    try:
+        resp = client.get(
+            f"{BINANCE_FAPI}/fapi/v1/klines",
+            params={"symbol": symbol, "interval": "1h", "limit": 50},
+        )
+        resp.raise_for_status()
+        closes = [float(k[4]) for k in resp.json()]
+        if len(closes) < 2:
+            return "up"
+        ema = closes[0]
+        k = 2.0 / (TREND_EMA_PERIOD + 1)
+        for c in closes[1:]:
+            ema = c * k + ema * (1 - k)
+        return "up" if closes[-1] >= ema else "down"
+    except Exception:
+        return "up"
+
+
+def is_strong_signal(hit: dict) -> bool:
+    """强信号：放量（vol_ratio >= STRONG_VOL_RATIO）且 OI 明显上升（同向增仓）。"""
+    if not STRONG_ONLY:
+        return True
+    oi_th = hit.get("oi_threshold", 1.0)
+    return hit["vol_ratio"] >= STRONG_VOL_RATIO and hit["oi_delta_pct"] >= oi_th
+
+
 def classify_signal(
     direction: str,
     oi_delta_pct: float,
@@ -219,10 +262,10 @@ def inspect_symbol(
 ) -> list[dict]:
     signals: list[dict] = []
     with httpx.Client(timeout=10.0) as client:
-        # 1. 拉取最近8根5m K线（用于计算近2根高低点区间涨幅/跌幅 + 成交量比）
+        # 1. 拉取最近20根5m K线（用于区间涨跌幅 + 成交量比 + ATR 动态止损）
         k_resp = client.get(
             f"{BINANCE_FAPI}/fapi/v1/klines",
-            params={"symbol": symbol, "interval": "5m", "limit": 8},
+            params={"symbol": symbol, "interval": "5m", "limit": 20},
         )
         k_resp.raise_for_status()
         klines = k_resp.json()
@@ -246,10 +289,22 @@ def inspect_symbol(
             return signals
 
         # 量比：最新一根成交量 vs 前6根均值
-        vols = [float(k[5]) for k in klines[:-1] if float(k[5]) > 0]
+        vols = [float(k[5]) for k in klines[-7:-1] if float(k[5]) > 0]
         avg_vol = sum(vols) / len(vols) if vols else 1.0
         last_vol = float(klines[-1][5])
         vol_ratio = last_vol / avg_vol if avg_vol > 0 else 1.0
+
+        # ATR14（基于5m K线真实波幅），用于动态止损
+        trs = []
+        for i in range(1, len(klines)):
+            h = float(klines[i][2])
+            l = float(klines[i][3])
+            pc = float(klines[i - 1][4])
+            trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+        recent_trs = trs[-14:] if len(trs) >= 14 else trs
+        atr = sum(recent_trs) / len(recent_trs) if recent_trs else 0.0
+        atr_pct = (atr / last_close * 100.0) if last_close > 0 else 0.0
+        sl_pct = min(max(atr_pct * ATR_SL_MULT, SL_MIN_PCT), SL_MAX_PCT)
 
         # 2. 拉取最近2条5m持仓量历史
         oi_resp = client.get(
@@ -286,6 +341,8 @@ def inspect_symbol(
                 "oi_delta_pct": oi_delta_pct,
                 "vol_ratio": vol_ratio,
                 "funding_pct": funding_pct,
+                "sl_pct": sl_pct,
+                "oi_threshold": cfg.oi_change_threshold_pct,
                 "regime": classify_signal(
                     "PUMP", oi_delta_pct, cfg.oi_change_threshold_pct,
                     vol_ratio, cfg.vol_surge_ratio, funding_pct,
@@ -448,7 +505,21 @@ def main() -> None:
             send_telegram(tg_client, msg)
             state[state_key] = {"ts": now, "price": hit["price"]}
 
-            # 3) 记录模拟开仓（同一时间仅一个持仓：已有持仓则跳过，但提醒照发）
+            # 3) 开仓过滤（提醒已发，开仓受限：过热 / 强信号 / 顺势）
+            if hit["move_pct"] > OVERHEAT_PCT:
+                print(f"[跳过开仓] {hit['symbol']} 过热 {hit['move_pct']:.2f}% > {OVERHEAT_PCT}%")
+                continue
+            if not is_strong_signal(hit):
+                print(f"[跳过开仓] {hit['symbol']} 非强信号（量比 {hit['vol_ratio']:.2f}x / OI {hit['oi_delta_pct']:+.2f}%）")
+                continue
+            if TREND_FILTER:
+                trend = fetch_trend(tg_client, hit["symbol"])
+                want_trend = "up" if hit["direction"] == "PUMP" else "down"
+                if trend != want_trend:
+                    print(f"[跳过开仓] {hit['symbol']} 逆趋势（1h 趋势 {trend}，方向 {hit['direction']}）")
+                    continue
+
+            # 4) 记录模拟开仓（多币种分散 + 反向冷却）
             opened = trader.open_position(
                 symbol=hit["symbol"],
                 direction=hit["direction"],
@@ -457,6 +528,7 @@ def main() -> None:
                 client=tg_client,
                 regime=hit["regime"],
                 funding_pct=hit["funding_pct"],
+                sl_pct=hit.get("sl_pct"),
             )
             if opened:
                 print(f"[模拟开仓] {opened.symbol} {opened.direction} @ {opened.entry_price} 杠杆x{opened.leverage}")

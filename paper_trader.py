@@ -10,6 +10,7 @@
 """
 import json
 import os
+import time
 from dataclasses import dataclass, asdict, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -44,6 +45,10 @@ def _parse_bool_env(key: str, default: str = "true") -> bool:
 ENABLE_TRAILING = _parse_bool_env("ENABLE_TRAILING", "true")
 ENABLE_PARTIAL_TP = _parse_bool_env("ENABLE_PARTIAL_TP", "true")
 ENABLE_FUNDING_PNL = _parse_bool_env("ENABLE_FUNDING_PNL", "true")
+
+# 多币种分散与反向冷却
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
+REVERSE_COOLDOWN_SECONDS = int(os.getenv("REVERSE_COOLDOWN_SECONDS", "1800"))  # 同币种反向开仓冷却
 
 
 @dataclass
@@ -95,6 +100,7 @@ class PaperTrader:
                 data.setdefault("initial_balance", INITIAL_BALANCE)
                 data.setdefault("positions", [])
                 data.setdefault("history", [])
+                data.setdefault("cooldowns", {})
                 return data
             except Exception:
                 pass
@@ -103,6 +109,7 @@ class PaperTrader:
             "initial_balance": INITIAL_BALANCE,
             "positions": [],
             "history": [],
+            "cooldowns": {},
         }
 
     def save(self) -> None:
@@ -168,9 +175,11 @@ class PaperTrader:
             return TP_WEAK
         return TP_NEUTRAL
 
-    def has_any_open_position(self) -> bool:
-        """全局是否已有任一未平仓持仓（同一时间只允许一个持仓）。"""
-        return any(p["status"] == "OPEN" for p in self.state["positions"])
+    def count_open_positions(self) -> int:
+        return len([p for p in self.state["positions"] if p["status"] == "OPEN"])
+
+    def has_open_position(self, symbol: str) -> bool:
+        return any(p["symbol"] == symbol and p["status"] == "OPEN" for p in self.state["positions"])
 
     def open_position(
         self,
@@ -181,14 +190,31 @@ class PaperTrader:
         client: Optional[httpx.Client] = None,
         regime: Optional[str] = None,
         funding_pct: Optional[float] = None,
+        sl_pct: Optional[float] = None,
     ) -> Optional[Position]:
-        """记录一笔模拟开仓。若已有任一未平仓持仓则跳过，返回 None。
+        """记录一笔模拟开仓。
 
-        提醒逻辑不受影响：其它币种机会仍会推送提醒，但在当前持仓平仓前不开新仓。
-        杠杆使用该币种在 Binance 上的最大可用杠杆（通过 leverageBracket 查询）。
+        - 多币种分散：最多同时持有 MAX_OPEN_POSITIONS 个持仓。
+        - 同一币种不重复开仓。
+        - 反向冷却：同币种平仓后 REVERSE_COOLDOWN_SECONDS 内禁止反向开仓（避免反复被收割）。
+        - 杠杆使用该币种在 Binance 上的最大可用杠杆（leverageBracket 查询）。
+        - 止损可用 ATR 动态传入（sl_pct），否则用 DEFAULT_SL_PCT。
         """
-        if price <= 0 or self.has_any_open_position():
+        if price <= 0:
             return None
+        if self.count_open_positions() >= MAX_OPEN_POSITIONS:
+            return None
+        if self.has_open_position(symbol):
+            return None
+
+        trade_dir = "LONG" if direction == "PUMP" else "SHORT"
+
+        # 反向冷却：平仓后短时间内不允许反向开仓
+        cd = self.state.get("cooldowns", {}).get(symbol)
+        if cd:
+            elapsed = int(time.time()) - int(cd.get("ts", 0))
+            if elapsed < REVERSE_COOLDOWN_SECONDS and cd.get("direction") != trade_dir:
+                return None
 
         balance = self.state["balance"]
         margin = balance * POSITION_SIZE_PCT
@@ -201,16 +227,16 @@ class PaperTrader:
         notional = margin * leverage
         quantity = notional / price
 
-        trade_dir = "LONG" if direction == "PUMP" else "SHORT"
         strength = self._signal_strength(regime, trade_dir)
         tp1_pct, tp2_pct = self._tp_levels(strength)
+        sl_use = sl_pct if (sl_pct is not None and sl_pct > 0) else DEFAULT_SL_PCT
 
         if trade_dir == "LONG":
-            stop_loss = price * (1 - DEFAULT_SL_PCT / 100.0)
+            stop_loss = price * (1 - sl_use / 100.0)
             tp1_price = price * (1 + tp1_pct / 100.0)
             take_profit = price * (1 + tp2_pct / 100.0)
         else:
-            stop_loss = price * (1 + DEFAULT_SL_PCT / 100.0)
+            stop_loss = price * (1 + sl_use / 100.0)
             tp1_price = price * (1 - tp1_pct / 100.0)
             take_profit = price * (1 - tp2_pct / 100.0)
 
@@ -398,8 +424,9 @@ class PaperTrader:
             if funding_exit is not None:
                 hours = self._holding_hours(pos.entry_time)
                 # 负费率下做空收费用（正收益），做多付费用；反之亦然
+                # funding_exit 为百分数（如 -0.9187 表示 -0.9187%），需除以 100 换算成小数
                 sign = -1.0 if pos.direction == "SHORT" else 1.0
-                funding_pnl = pos.remaining_qty * pos.entry_price * sign * funding_exit * (hours / 8.0)
+                funding_pnl = pos.remaining_qty * pos.entry_price * sign * (funding_exit / 100.0) * (hours / 8.0)
                 pnl_usdt += funding_pnl
 
         pos.status = "CLOSED"
@@ -411,6 +438,12 @@ class PaperTrader:
 
         self.state["balance"] = round(self.state["balance"] + pnl_usdt, 4)
         self.state["history"].append(asdict(pos))
+
+        # 完全平仓后，对该币种设置反向冷却（避免立刻反向再被收割）
+        self.state.setdefault("cooldowns", {})[pos.symbol] = {
+            "ts": int(time.time()),
+            "direction": pos.direction,
+        }
 
         return {
             "symbol": pos.symbol,
