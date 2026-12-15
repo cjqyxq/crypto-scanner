@@ -55,6 +55,10 @@ ATR_SL_MULT = float(os.getenv("ATR_SL_MULT", "1.5"))       # 止损 = ATR × 倍
 SL_MIN_PCT = float(os.getenv("SL_MIN_PCT", "1.5"))         # 止损百分比下限
 SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "5.0"))         # 止损百分比上限
 
+# ---- 监控范围 ----
+SCAN_ALL = _env_bool("SCAN_ALL", "true")                   # 全市场扫描（所有可交易 USDT 永续）
+MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))  # 24h成交额下限(USDT)，0=不过滤
+
 
 @dataclass(frozen=True)
 class GroupConfig:
@@ -100,12 +104,25 @@ def parse_symbol_env(env_key: str, fallback: list[str]) -> list[str]:
     return list(dict.fromkeys(items))
 
 
-def build_grouped_symbols() -> dict[str, list[str]]:
-    major_syms = parse_symbol_env("MAJOR_SYMBOLS", DEFAULT_MAJOR_SYMBOLS)
+def build_grouped_symbols(active_symbols: set[str], quote_volumes: dict[str, float] | None = None) -> dict[str, list[str]]:
+    """构建监控分组。
+
+    - MAJOR：主流币组（默认 10 个，仅保留可交易者）。
+    - HIGH_VOL：
+        * 若显式设置 HIGH_VOL_SYMBOLS -> 用该白名单；
+        * 否则若 SCAN_ALL=true -> 扫描全市场所有可交易 USDT 永续（排除主流币组）；
+        * 否则退回固定 DEFAULT_TOP100_SYMBOLS 白名单。
+    """
+    major_syms = [s for s in parse_symbol_env("MAJOR_SYMBOLS", DEFAULT_MAJOR_SYMBOLS) if s in active_symbols]
     major_set = set(major_syms)
 
     if os.getenv("HIGH_VOL_SYMBOLS", "").strip():
-        high_vol_syms = parse_symbol_env("HIGH_VOL_SYMBOLS", [])
+        high_vol_syms = [s for s in parse_symbol_env("HIGH_VOL_SYMBOLS", []) if s in active_symbols]
+    elif SCAN_ALL:
+        candidates = [s for s in active_symbols if s not in major_set]
+        if quote_volumes is not None and MIN_QUOTE_VOLUME > 0:
+            candidates = [s for s in candidates if quote_volumes.get(s, 0.0) >= MIN_QUOTE_VOLUME]
+        high_vol_syms = sorted(candidates)
     else:
         base_high_vol = [s for s in DEFAULT_TOP100_SYMBOLS if s not in major_set]
         for focus_sym in ("EDENUSDT", "ICNTUSDT"):
@@ -178,6 +195,22 @@ def fetch_prices(client: httpx.Client, symbols: set[str]) -> dict[str, float]:
             except (KeyError, ValueError):
                 pass
     return prices
+
+
+def fetch_quote_volumes(client: httpx.Client) -> dict[str, float]:
+    """获取所有合约 24h 成交额（quoteVolume，USDT），用于按成交额过滤小币。"""
+    resp = client.get(f"{BINANCE_FAPI}/fapi/v1/ticker/24hr")
+    resp.raise_for_status()
+    volumes: dict[str, float] = {}
+    for row in resp.json():
+        sym = row.get("symbol")
+        qv = row.get("quoteVolume")
+        if sym and qv is not None:
+            try:
+                volumes[sym] = float(qv)
+            except ValueError:
+                pass
+    return volumes
 
 
 def fetch_trend(client: httpx.Client, symbol: str) -> str:
@@ -410,15 +443,20 @@ def main() -> None:
     state = load_state()
     now = int(time.time())
     utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    grouped_symbols = build_grouped_symbols()
+
+    with httpx.Client(timeout=15.0) as meta_client:
+        active_symbols = fetch_active_perpetuals(meta_client)
+        funding_map = fetch_funding_map(meta_client)
+        quote_volumes = fetch_quote_volumes(meta_client) if (SCAN_ALL and MIN_QUOTE_VOLUME > 0) else None
+
+    grouped_symbols = build_grouped_symbols(active_symbols, quote_volumes)
     configs = {
         MAJOR_CONFIG.name: MAJOR_CONFIG,
         HIGH_VOL_CONFIG.name: HIGH_VOL_CONFIG,
     }
 
-    with httpx.Client(timeout=15.0) as meta_client:
-        active_symbols = fetch_active_perpetuals(meta_client)
-        funding_map = fetch_funding_map(meta_client)
+    if SCAN_ALL and not os.getenv("HIGH_VOL_SYMBOLS", "").strip():
+        print(f"[监控模式] 全市场扫描：共 {len(active_symbols)} 个可交易 USDT 永续，实时覆盖所有币种")
 
     tasks: list[tuple[str, GroupConfig]] = []
     skipped_all: list[str] = []
