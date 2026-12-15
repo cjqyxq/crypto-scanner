@@ -1,0 +1,469 @@
+import json
+import os
+import time
+
+from load_env import load_dotenv
+load_dotenv()  # 在读取任何环境变量/导入依赖模块之前加载 .env
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import httpx
+
+from paper_trader import PaperTrader
+
+BINANCE_FAPI = "https://fapi.binance.com"
+
+DEFAULT_TOP100_SYMBOLS = [
+    "BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "TRXUSDT", "HYPEUSDT", "ZECUSDT",
+    "DOGEUSDT", "XMRUSDT", "LINKUSDT", "ADAUSDT", "XLMUSDT", "BCHUSDT", "NEARUSDT", "LTCUSDT",
+    "CCUSDT", "XAUTUSDT", "AVAXUSDT", "UNIUSDT", "SUIUSDT", "GRAMUSDT", "HBARUSDT", "SHIBUSDT",
+    "TAOUSDT", "CROUSDT", "PAXGUSDT", "PEPEUSDT", "PIEVERSEUSDT", "QNTUSDT", "ENAUSDT", "AAVEUSDT",
+    "MUSDT", "JSTUSDT", "VVVUSDT", "PUMPUSDT", "ASTERUSDT", "ONDOUSDT", "SKYUSDT", "DOTUSDT",
+    "MORPHOUSDT", "ALGOUSDT", "ICPUSDT", "WLDUSDT", "ETCUSDT", "MNTUSDT", "ARBUSDT", "KASUSDT",
+    "JUPUSDT", "POLUSDT", "NIGHTUSDT", "RENDERUSDT", "XDCUSDT", "ATOMUSDT", "ZROUSDT", "MONUSDT",
+    "VIRTUALUSDT", "PENGUUSDT", "CRVUSDT", "FILUSDT", "FETUSDT", "INJUSDT", "PENDLEUSDT", "ETHFIUSDT",
+    "APTUSDT", "TIAUSDT", "LITUSDT", "PYTHUSDT", "TRUMPUSDT", "SPXUSDT", "DASHUSDT", "BONKUSDT",
+    "STXUSDT", "SEIUSDT", "AEROUSDT", "RAYUSDT", "VETUSDT", "XTZUSDT", "CAKEUSDT", "BEAMXUSDT",
+    "EDENUSDT", "ICNTUSDT",
+]
+
+DEFAULT_MAJOR_SYMBOLS = [
+    "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT",
+    "DOGEUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT", "SUIUSDT",
+]
+
+SCAN_MODE = os.getenv("SCAN_MODE", "both").strip().lower()  # both | pump | dump
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "8"))
+STATE_FILE = os.getenv("STATE_FILE", "alert_state.json")
+
+TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+
+
+@dataclass(frozen=True)
+class GroupConfig:
+    name: str
+    label: str
+    drop_threshold_pct: float
+    pump_threshold_pct: float
+    oi_change_threshold_pct: float
+    vol_surge_ratio: float
+    cooldown_seconds: int
+    re_alert_pct: float
+
+
+MAJOR_CONFIG = GroupConfig(
+    name="MAJOR",
+    label="主流币组",
+    drop_threshold_pct=float(os.getenv("MAJOR_DROP_THRESHOLD_PCT", "1.8")),
+    pump_threshold_pct=float(os.getenv("MAJOR_PUMP_THRESHOLD_PCT", "2.0")),
+    oi_change_threshold_pct=float(os.getenv("MAJOR_OI_CHANGE_THRESHOLD_PCT", "1.0")),
+    vol_surge_ratio=float(os.getenv("MAJOR_VOL_SURGE_RATIO", "1.5")),
+    cooldown_seconds=int(os.getenv("MAJOR_COOLDOWN_SECONDS", "600")),
+    re_alert_pct=float(os.getenv("MAJOR_RE_ALERT_PCT", "1.5")),
+)
+
+HIGH_VOL_CONFIG = GroupConfig(
+    name="HIGH_VOL",
+    label="高波动/山寨组",
+    drop_threshold_pct=float(os.getenv("HIGH_VOL_DROP_THRESHOLD_PCT", "3.5")),
+    pump_threshold_pct=float(os.getenv("HIGH_VOL_PUMP_THRESHOLD_PCT", "4.5")),
+    oi_change_threshold_pct=float(os.getenv("HIGH_VOL_OI_CHANGE_THRESHOLD_PCT", "2.0")),
+    vol_surge_ratio=float(os.getenv("HIGH_VOL_VOL_SURGE_RATIO", "1.8")),
+    cooldown_seconds=int(os.getenv("HIGH_VOL_COOLDOWN_SECONDS", "900")),
+    re_alert_pct=float(os.getenv("HIGH_VOL_RE_ALERT_PCT", "2.5")),
+)
+
+
+def parse_symbol_env(env_key: str, fallback: list[str]) -> list[str]:
+    raw = os.getenv(env_key, "").strip()
+    if raw:
+        items = [s.strip().upper() for s in raw.split(",") if s.strip()]
+    else:
+        items = list(fallback)
+    return list(dict.fromkeys(items))
+
+
+def build_grouped_symbols() -> dict[str, list[str]]:
+    major_syms = parse_symbol_env("MAJOR_SYMBOLS", DEFAULT_MAJOR_SYMBOLS)
+    major_set = set(major_syms)
+
+    if os.getenv("HIGH_VOL_SYMBOLS", "").strip():
+        high_vol_syms = parse_symbol_env("HIGH_VOL_SYMBOLS", [])
+    else:
+        base_high_vol = [s for s in DEFAULT_TOP100_SYMBOLS if s not in major_set]
+        for focus_sym in ("EDENUSDT", "ICNTUSDT"):
+            if focus_sym not in major_set and focus_sym not in base_high_vol:
+                base_high_vol.append(focus_sym)
+        high_vol_syms = list(dict.fromkeys(base_high_vol))
+
+    return {
+        MAJOR_CONFIG.name: major_syms,
+        HIGH_VOL_CONFIG.name: high_vol_syms,
+    }
+
+
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def save_state(state: dict) -> None:
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def fetch_active_perpetuals(client: httpx.Client) -> set[str]:
+    resp = client.get(f"{BINANCE_FAPI}/fapi/v1/exchangeInfo")
+    resp.raise_for_status()
+    data = resp.json()
+    active = set()
+    for item in data.get("symbols", []):
+        if (
+            item.get("contractType") == "PERPETUAL"
+            and item.get("quoteAsset") == "USDT"
+            and item.get("status") == "TRADING"
+        ):
+            active.add(item["symbol"])
+    return active
+
+
+def fetch_funding_map(client: httpx.Client) -> dict[str, float]:
+    resp = client.get(f"{BINANCE_FAPI}/fapi/v1/premiumIndex")
+    resp.raise_for_status()
+    funding_map: dict[str, float] = {}
+    for row in resp.json():
+        sym = row.get("symbol")
+        rate_str = row.get("lastFundingRate")
+        if sym and rate_str is not None:
+            try:
+                funding_map[sym] = float(rate_str) * 100.0
+            except ValueError:
+                pass
+    return funding_map
+
+
+def fetch_prices(client: httpx.Client, symbols: set[str]) -> dict[str, float]:
+    if not symbols:
+        return {}
+    resp = client.get(f"{BINANCE_FAPI}/fapi/v1/ticker/price")
+    resp.raise_for_status()
+    prices: dict[str, float] = {}
+    for row in resp.json():
+        sym = row.get("symbol")
+        if sym in symbols:
+            try:
+                prices[sym] = float(row["price"])
+            except (KeyError, ValueError):
+                pass
+    return prices
+
+
+def classify_signal(
+    direction: str,
+    oi_delta_pct: float,
+    oi_threshold_pct: float,
+    vol_ratio: float,
+    vol_surge_ratio: float,
+    funding_pct: float | None,
+) -> str:
+    vol_tag = (
+        f"放量（量比 <b>{vol_ratio:.2f}x</b>）"
+        if vol_ratio >= vol_surge_ratio
+        else f"量能一般（量比 <b>{vol_ratio:.2f}x</b>）"
+    )
+
+    if direction == "PUMP":
+        if oi_delta_pct >= oi_threshold_pct and vol_ratio >= vol_surge_ratio:
+            base = f"🚀 急涨 + OI明显上升 + {vol_tag}（偏主力资金进场/逼空延续，结构较强）"
+        elif oi_delta_pct >= oi_threshold_pct:
+            base = f"🟢 急涨 + OI明显上升 + {vol_tag}（多空增仓博弈，留意是否持续放量）"
+        elif oi_delta_pct <= -oi_threshold_pct:
+            base = f"🟠 急涨 + OI明显下降 + {vol_tag}（偏空头止损平仓回补，谨防冲高回落/插针）"
+        else:
+            base = f"⚪ 急涨 + OI变化平缓 + {vol_tag}（观察是否突破前高并站稳）"
+
+        if funding_pct is not None and funding_pct >= 0.05:
+            base += (
+                f"\n• 🔥 正费率偏高提示：当前资金费率 <b>{funding_pct:+.4f}%</b>，"
+                f"短期做多拥挤度上升，注意高位获利盘回吐"
+            )
+        return base
+
+    # DUMP 方向
+    if oi_delta_pct >= oi_threshold_pct:
+        base = f"🔴 急跌 + OI明显上升 + {vol_tag}（偏主力主动开空/砸盘，延续性较强）"
+    elif oi_delta_pct <= -oi_threshold_pct:
+        base = f"🟡 急跌 + OI明显下降 + {vol_tag}（偏多头止损/平仓，注意反抽与插针）"
+    else:
+        base = f"⚪ 急跌 + OI变化平缓 + {vol_tag}（观察成交量与下方承接）"
+
+    if funding_pct is not None and funding_pct <= -0.5:
+        base += (
+            f"\n• ⚠️ 极端负费率提示：当前资金费率 <b>{funding_pct:.4f}%</b>，"
+            f"空头成本高，急跌后需防空头平仓引发的反向轧空插针"
+        )
+    return base
+
+
+def inspect_symbol(
+    symbol: str,
+    cfg: GroupConfig,
+    funding_pct: float | None,
+) -> list[dict]:
+    signals: list[dict] = []
+    with httpx.Client(timeout=10.0) as client:
+        # 1. 拉取最近8根5m K线（用于计算近2根高低点区间涨幅/跌幅 + 成交量比）
+        k_resp = client.get(
+            f"{BINANCE_FAPI}/fapi/v1/klines",
+            params={"symbol": symbol, "interval": "5m", "limit": 8},
+        )
+        k_resp.raise_for_status()
+        klines = k_resp.json()
+        if len(klines) < 3:
+            return signals
+
+        recent_low = min(float(k[3]) for k in klines[-2:])
+        recent_high = max(float(k[2]) for k in klines[-2:])
+        last_close = float(klines[-1][4])
+
+        pump_pct = (
+            ((last_close - recent_low) / recent_low) * 100.0 if recent_low > 0 else 0.0
+        )
+        drop_pct = (
+            ((recent_high - last_close) / recent_high) * 100.0 if recent_high > 0 else 0.0
+        )
+
+        need_pump = SCAN_MODE in ("both", "pump") and pump_pct >= cfg.pump_threshold_pct
+        need_dump = SCAN_MODE in ("both", "dump") and drop_pct >= cfg.drop_threshold_pct
+        if not need_pump and not need_dump:
+            return signals
+
+        # 量比：最新一根成交量 vs 前6根均值
+        vols = [float(k[5]) for k in klines[:-1] if float(k[5]) > 0]
+        avg_vol = sum(vols) / len(vols) if vols else 1.0
+        last_vol = float(klines[-1][5])
+        vol_ratio = last_vol / avg_vol if avg_vol > 0 else 1.0
+
+        # 2. 拉取最近2条5m持仓量历史
+        oi_resp = client.get(
+            f"{BINANCE_FAPI}/futures/data/openInterestHist",
+            params={"symbol": symbol, "period": "5m", "limit": 2},
+        )
+        oi_resp.raise_for_status()
+        oi_hist = oi_resp.json()
+        if len(oi_hist) < 2:
+            return signals
+
+        prev_oi_val = float(oi_hist[-2]["sumOpenInterestValue"])
+        curr_oi_val = float(oi_hist[-1]["sumOpenInterestValue"])
+        oi_delta_pct = (
+            ((curr_oi_val - prev_oi_val) / prev_oi_val) * 100.0
+            if prev_oi_val > 0
+            else 0.0
+        )
+
+        if need_pump:
+            signals.append({
+                "direction": "PUMP",
+                "group_name": cfg.name,
+                "group_label": cfg.label,
+                "threshold_pct": cfg.pump_threshold_pct,
+                "cooldown_seconds": cfg.cooldown_seconds,
+                "re_alert_pct": cfg.re_alert_pct,
+                "symbol": symbol,
+                "price": last_close,
+                "anchor_price": recent_low,
+                "anchor_label": "近期低点",
+                "move_pct": pump_pct,
+                "oi_value_m": curr_oi_val / 1e6,
+                "oi_delta_pct": oi_delta_pct,
+                "vol_ratio": vol_ratio,
+                "funding_pct": funding_pct,
+                "regime": classify_signal(
+                    "PUMP", oi_delta_pct, cfg.oi_change_threshold_pct,
+                    vol_ratio, cfg.vol_surge_ratio, funding_pct,
+                ),
+            })
+
+        if need_dump:
+            signals.append({
+                "direction": "DUMP",
+                "group_name": cfg.name,
+                "group_label": cfg.label,
+                "threshold_pct": cfg.drop_threshold_pct,
+                "cooldown_seconds": cfg.cooldown_seconds,
+                "re_alert_pct": cfg.re_alert_pct,
+                "symbol": symbol,
+                "price": last_close,
+                "anchor_price": recent_high,
+                "anchor_label": "近期高点",
+                "move_pct": drop_pct,
+                "oi_value_m": curr_oi_val / 1e6,
+                "oi_delta_pct": oi_delta_pct,
+                "vol_ratio": vol_ratio,
+                "funding_pct": funding_pct,
+                "regime": classify_signal(
+                    "DUMP", oi_delta_pct, cfg.oi_change_threshold_pct,
+                    vol_ratio, cfg.vol_surge_ratio, funding_pct,
+                ),
+            })
+
+    return signals
+
+
+def send_telegram(client: httpx.Client, text: str) -> None:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print(text)
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+    resp = client.post(
+        url,
+        json={
+            "chat_id": TG_CHAT_ID,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        },
+    )
+    resp.raise_for_status()
+
+
+def should_send(state_entry: dict, hit: dict, now: int) -> bool:
+    last_ts = int(state_entry.get("ts", 0))
+    last_price = float(state_entry.get("price", 0.0))
+    if (now - last_ts) >= hit["cooldown_seconds"]:
+        return True
+    if last_price <= 0:
+        return True
+    if hit["direction"] == "PUMP":
+        further_move = ((hit["price"] - last_price) / last_price) * 100.0
+    else:
+        further_move = ((last_price - hit["price"]) / last_price) * 100.0
+    return further_move >= hit["re_alert_pct"]
+
+
+def main() -> None:
+    state = load_state()
+    now = int(time.time())
+    utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    grouped_symbols = build_grouped_symbols()
+    configs = {
+        MAJOR_CONFIG.name: MAJOR_CONFIG,
+        HIGH_VOL_CONFIG.name: HIGH_VOL_CONFIG,
+    }
+
+    with httpx.Client(timeout=15.0) as meta_client:
+        active_symbols = fetch_active_perpetuals(meta_client)
+        funding_map = fetch_funding_map(meta_client)
+
+    tasks: list[tuple[str, GroupConfig]] = []
+    skipped_all: list[str] = []
+    for grp_name, syms in grouped_symbols.items():
+        cfg = configs[grp_name]
+        for sym in syms:
+            if sym in active_symbols:
+                tasks.append((sym, cfg))
+            else:
+                skipped_all.append(f"{grp_name}:{sym}")
+
+    if skipped_all:
+        print(f"已跳过非可交易/未上架永续标的 ({len(skipped_all)}): {', '.join(skipped_all)}")
+
+    hits: list[dict] = []
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_map = {
+            executor.submit(inspect_symbol, sym, cfg, funding_map.get(sym)): (sym, cfg)
+            for sym, cfg in tasks
+        }
+        for future in as_completed(future_map):
+            sym, cfg = future_map[future]
+            try:
+                res_list = future.result()
+                if res_list:
+                    hits.extend(res_list)
+            except Exception as exc:
+                print(f"[{cfg.name}:{sym}] 扫描异常: {exc}")
+
+    hits.sort(key=lambda x: x["move_pct"], reverse=True)
+
+    trader = PaperTrader()
+
+    with httpx.Client(timeout=10.0) as tg_client:
+        # 1) 先检查已有持仓是否触及止盈/止损（同一时间仅允许一个持仓）
+        open_syms = {p["symbol"] for p in trader.state["positions"] if p["status"] == "OPEN"}
+        check_syms = open_syms | {h["symbol"] for h in hits}
+        price_map = fetch_prices(tg_client, check_syms)
+        for h in hits:
+            price_map.setdefault(h["symbol"], h["price"])
+
+        for cp in trader.check_positions(price_map):
+            print(f"[模拟平仓] {cp['symbol']} {cp['direction']} 原因={cp['reason']} 盈亏={cp['pnl_usdt']:+.4f} USDT")
+            close_msg = (
+                f"🧾 <b>模拟平仓</b>：{cp['symbol']} {cp['direction']}\n"
+                f"• 入场 <code>{cp['entry_price']}</code> → 出场 <code>{cp['exit_price']}</code>\n"
+                f"• 盈亏：<b>{cp['pnl_usdt']:+.2f} USDT</b>（{cp['pnl_pct']:+.2f}%）\n"
+                f"• 原因：{cp['reason']}"
+            )
+            send_telegram(tg_client, close_msg)
+
+        # 2) 发送提醒（始终发送，不受持仓限制影响）
+        for hit in hits:
+            state_key = f"{hit['direction']}:{hit['group_name']}:{hit['symbol']}"
+            if not should_send(state.get(state_key, {}), hit, now):
+                continue
+
+            is_pump = hit["direction"] == "PUMP"
+            title_prefix = "📈 <b>合约急涨异动" if is_pump else "🚨 <b>合约急跌异动"
+            sign_prefix = "+" if is_pump else "-"
+
+            funding_line = (
+                f"• 资金费率：<b>{hit['funding_pct']:+.4f}%</b>\n"
+                if hit["funding_pct"] is not None
+                else ""
+            )
+            msg = (
+                f"{title_prefix}：{hit['symbol']}</b> [{hit['group_label']}]\n"
+                f"• 现价：<code>{hit['price']}</code>（{hit['anchor_label']} <code>{hit['anchor_price']}</code>）\n"
+                f"• 短期幅度：<b>{sign_prefix}{hit['move_pct']:.2f}%</b>（阈值 {sign_prefix}{hit['threshold_pct']:.1f}%）\n"
+                f"• 持仓量（OI）：<b>${hit['oi_value_m']:.2f}M</b>（5m变化 <b>{hit['oi_delta_pct']:+.2f}%</b>）\n"
+                f"{funding_line}"
+                f"• 盘面判别：{hit['regime']}\n"
+                f"• 时间：{utc_str}"
+            )
+            send_telegram(tg_client, msg)
+            state[state_key] = {"ts": now, "price": hit["price"]}
+
+            # 3) 记录模拟开仓（同一时间仅一个持仓：已有持仓则跳过，但提醒照发）
+            opened = trader.open_position(
+                symbol=hit["symbol"],
+                direction=hit["direction"],
+                price=hit["price"],
+                group_name=hit["group_label"],
+                client=tg_client,
+            )
+            if opened:
+                print(f"[模拟开仓] {opened.symbol} {opened.direction} @ {opened.entry_price} 杠杆x{opened.leverage}")
+                open_msg = (
+                    f"💼 <b>模拟开仓</b>：{opened.symbol} {opened.direction}\n"
+                    f"• 入场价：<code>{opened.entry_price}</code>\n"
+                    f"• 杠杆：x{opened.leverage}（该币种最大可用）\n"
+                    f"• 名义价值：${opened.notional:.2f}\n"
+                    f"• 止损：<code>{opened.stop_loss:.6g}</code> / 止盈：<code>{opened.take_profit:.6g}</code>"
+                )
+                send_telegram(tg_client, open_msg)
+
+    save_state(state)
+    trader.save()
+    print()
+    print(trader.format_stats_report())
+
+
+if __name__ == "__main__":
+    main()
