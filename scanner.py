@@ -546,7 +546,18 @@ def main() -> None:
         for h in hits:
             price_map.setdefault(h["symbol"], h["price"])
 
-        for cp in trader.check_positions(price_map, funding_map):
+        cp_closed, cp_added = trader.check_positions(price_map, funding_map)
+        for ad in cp_added:
+            print(f"[模拟加仓] {ad['symbol']} {ad['direction']} 第{ad['add_index']}次加仓 @ {ad['price']} 均价={ad['avg_price']} 累计名义=${ad['notional']:.2f}")
+            add_msg = (
+                f"➕ <b>趋势加仓</b>：{ad['symbol']} {ad['direction']}（第 {ad['add_index']} 次）\n"
+                f"• 加仓价：<code>{ad['price']}</code>\n"
+                f"• 加仓后均价：<code>{ad['avg_price']}</code>\n"
+                f"• 累计名义价值：${ad['notional']:.2f}\n"
+                f"• 止损上移至：<code>{ad['stop_loss']:.6g}</code>"
+            )
+            send_telegram(tg_client, add_msg)
+        for cp in cp_closed:
             print(f"[模拟平仓] {cp['symbol']} {cp['direction']} 原因={cp['reason']} 盈亏={cp['pnl_usdt']:+.4f} USDT")
             is_partial = cp.get("remaining_qty", 0) > 0
             reason_label = {
@@ -588,6 +599,23 @@ def main() -> None:
                 f"• 盘面判别：{hit['regime']}\n"
                 f"• 时间：{utc_str}"
             )
+            # 0) 报警层噪音过滤：逆大周期 / 中继回撤 的急涨急跌，不再推送 Telegram 提醒（只打印控制台）
+            if TREND_FILTER:
+                ctx = fetch_market_context(tg_client, hit["symbol"])
+                hit["_ctx"] = ctx  # 供后面开仓过滤复用，避免重复拉 1h 数据
+                is_pump = hit["direction"] == "PUMP"
+                if TREND_REQUIRE_ALIGN:
+                    align_ok = ctx["bullish"] if is_pump else ctx["bearish"]
+                    if not align_ok:
+                        print(f"[静默噪音] {hit['symbol']} 大周期未形成{'多头' if is_pump else '空头'}排列，跳过报警")
+                        continue
+                if is_pump and ctx["drawdown_pct"] >= DRAWDOWN_PCT:
+                    print(f"[静默噪音] {hit['symbol']} 近期自高点已跌 {ctx['drawdown_pct']:.1f}% (≥{DRAWDOWN_PCT}%)，急涨疑似中继死猫跳，跳过报警")
+                    continue
+                if (not is_pump) and ctx["runup_pct"] >= RUNUP_PCT:
+                    print(f"[静默噪音] {hit['symbol']} 近期自低点已涨 {ctx['runup_pct']:.1f}% (≥{RUNUP_PCT}%)，急跌疑似中继回吐，跳过报警")
+                    continue
+
             send_telegram(tg_client, msg)
             state[state_key] = {"ts": now, "price": hit["price"]}
 
@@ -603,7 +631,7 @@ def main() -> None:
                 continue
             if TREND_FILTER:
                 is_pump = hit["direction"] == "PUMP"
-                ctx = fetch_market_context(tg_client, hit["symbol"])
+                ctx = hit.get("_ctx") or fetch_market_context(tg_client, hit["symbol"])
                 if TREND_REQUIRE_ALIGN:
                     align_ok = ctx["bullish"] if is_pump else ctx["bearish"]
                     if not align_ok:
@@ -629,17 +657,27 @@ def main() -> None:
                 sl_pct=hit.get("sl_pct"),
             )
             if opened:
-                print(f"[模拟开仓] {opened.symbol} {opened.direction} @ {opened.entry_price} 杠杆x{opened.leverage}")
-                open_msg = (
-                    f"💼 <b>模拟开仓</b>：{opened.symbol} {opened.direction}\n"
-                    f"• 入场价：<code>{opened.entry_price}</code>\n"
-                    f"• 杠杆：x{opened.leverage}（该币种最大可用）\n"
-                    f"• 名义价值：${opened.notional:.2f}\n"
-                    f"• 第一档止盈：<code>{opened.tp1_price:.6g}</code>（平 {int(TP1_QTY_PCT*100)}%）\n"
-                    f"• 最终止盈：<code>{opened.take_profit:.6g}</code> / 止损：<code>{opened.stop_loss:.6g}</code>\n"
-                    f"• 移动止损：浮盈 ≥{TRAILING_ACTIVATE_PCT:.1f}% 激活，回撤 {TRAILING_CALLBACK_PCT:.1f}%"
-                )
-                send_telegram(tg_client, open_msg)
+                if getattr(opened, "_is_add", False):
+                    print(f"[模拟加仓] {opened.symbol} {opened.direction} 第{opened.add_count}次加仓（信号驱动）@ 均价{opened.entry_price} 累计名义=${opened.notional:.2f}")
+                    add_sig_msg = (
+                        f"➕ <b>趋势加仓</b>：{opened.symbol} {opened.direction}（第 {opened.add_count} 次，信号驱动）\n"
+                        f"• 加仓后均价：<code>{opened.entry_price}</code>\n"
+                        f"• 累计名义价值：${opened.notional:.2f}\n"
+                        f"• 止损上移至：<code>{opened.stop_loss:.6g}</code>"
+                    )
+                    send_telegram(tg_client, add_sig_msg)
+                else:
+                    print(f"[模拟开仓] {opened.symbol} {opened.direction} @ {opened.entry_price} 杠杆x{opened.leverage}")
+                    open_msg = (
+                        f"💼 <b>模拟开仓</b>：{opened.symbol} {opened.direction}\n"
+                        f"• 入场价：<code>{opened.entry_price}</code>\n"
+                        f"• 杠杆：x{opened.leverage}（该币种最大可用）\n"
+                        f"• 名义价值：${opened.notional:.2f}\n"
+                        f"• 第一档止盈：<code>{opened.tp1_price:.6g}</code>（平 {int(TP1_QTY_PCT*100)}%）\n"
+                        f"• 最终止盈：<code>{opened.take_profit:.6g}</code> / 止损：<code>{opened.stop_loss:.6g}</code>\n"
+                        f"• 移动止损：浮盈 ≥{TRAILING_ACTIVATE_PCT:.1f}% 激活，回撤 {TRAILING_CALLBACK_PCT:.1f}%"
+                    )
+                    send_telegram(tg_client, open_msg)
 
     save_state(state)
     trader.save()

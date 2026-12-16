@@ -46,6 +46,17 @@ ENABLE_TRAILING = _parse_bool_env("ENABLE_TRAILING", "true")
 ENABLE_PARTIAL_TP = _parse_bool_env("ENABLE_PARTIAL_TP", "true")
 ENABLE_FUNDING_PNL = _parse_bool_env("ENABLE_FUNDING_PNL", "true")
 
+# ---- 趋势金字塔加仓 / 回调加仓 / 敞口上限 ----
+ENABLE_PYRAMID = _parse_bool_env("ENABLE_PYRAMID", "true")        # 启用同向盈利加仓
+ADD_PNL_PCT = float(os.getenv("ADD_PNL_PCT", "2.0"))             # 浮盈达到此值(%)才允许加仓
+ADD_MAX_TIMES = int(os.getenv("ADD_MAX_TIMES", "2"))             # 单笔最多加仓次数
+ADD_RATIO = float(os.getenv("ADD_RATIO", "0.5"))                 # 每次加仓量 = 首仓 × ADD_RATIO^(第几次)
+MAX_TOTAL_NOTIONAL_MULT = float(os.getenv("MAX_TOTAL_NOTIONAL_MULT", "3.0"))  # 总名义 ≤ 余额×此倍数
+ENABLE_PULLBACK_ADD = _parse_bool_env("ENABLE_PULLBACK_ADD", "true")  # 回调加仓（浮盈从峰值回撤到盈利带）
+PULLBACK_ADD_MIN_FLOAT = float(os.getenv("PULLBACK_ADD_MIN_FLOAT", "0.3"))  # 回调后浮盈带下限(%)
+PULLBACK_ADD_MAX_FLOAT = float(os.getenv("PULLBACK_ADD_MAX_FLOAT", "1.0"))  # 回调后浮盈带上限(%)
+ADD_MIN_INTERVAL_SECONDS = int(os.getenv("ADD_MIN_INTERVAL_SECONDS", "600"))  # 两次加仓最小间隔
+
 # 多币种分散与反向冷却
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
 REVERSE_COOLDOWN_SECONDS = int(os.getenv("REVERSE_COOLDOWN_SECONDS", "1800"))  # 同币种反向开仓冷却
@@ -83,9 +94,18 @@ class Position:
     # 已实现盈亏累计（含分批止盈的第一档部分平仓盈亏），用于完整记录单笔总盈亏
     realized_pnl: float = 0.0
 
+    # 趋势加仓相关
+    base_notional: Optional[float] = None   # 首仓名义价值（用于按比例计算后续加仓量）
+    add_count: int = 0                       # 已加仓次数
+    peak_float_pct: float = 0.0              # 浮盈百分比峰值（用于回调加仓判断）
+    last_add_ts: int = 0                      # 上次加仓时间戳
+    last_add_price: float = 0.0              # 上次加仓成交价
+
     def __post_init__(self):
         if self.remaining_qty is None:
             self.remaining_qty = self.quantity
+        if self.base_notional is None:
+            self.base_notional = self.notional
 
 
 class PaperTrader:
@@ -184,6 +204,12 @@ class PaperTrader:
     def has_open_position(self, symbol: str) -> bool:
         return any(p["symbol"] == symbol and p["status"] == "OPEN" for p in self.state["positions"])
 
+    def get_open_position(self, symbol: str) -> Optional[dict]:
+        for p in self.state["positions"]:
+            if p["symbol"] == symbol and p["status"] == "OPEN":
+                return p
+        return None
+
     def open_position(
         self,
         symbol: str,
@@ -198,19 +224,29 @@ class PaperTrader:
         """记录一笔模拟开仓。
 
         - 多币种分散：最多同时持有 MAX_OPEN_POSITIONS 个持仓。
-        - 同一币种不重复开仓。
+        - 同一币种同向可加仓（浮盈≥ADD_PNL_PCT 且未达 ADD_MAX_TIMES）；反向不加仓。
         - 反向冷却：同币种平仓后 REVERSE_COOLDOWN_SECONDS 内禁止反向开仓（避免反复被收割）。
         - 杠杆使用该币种在 Binance 上的最大可用杠杆（leverageBracket 查询）。
         - 止损可用 ATR 动态传入（sl_pct），否则用 DEFAULT_SL_PCT。
         """
         if price <= 0:
             return None
-        if self.count_open_positions() >= MAX_OPEN_POSITIONS:
-            return None
-        if self.has_open_position(symbol):
-            return None
 
         trade_dir = "LONG" if direction == "PUMP" else "SHORT"
+
+        existing = self.get_open_position(symbol)
+        if existing is not None:
+            # 同币种已持仓：同向则尝试加仓，反向拒绝（不做对冲）
+            if existing["direction"] == trade_dir:
+                res = self._try_add_position(existing, price, regime, sl_pct, is_signal_add=True)
+                if res is not None:
+                    self.save()
+                return res
+            return None
+
+        # 新增持仓：检查并行持仓上限与反向冷却
+        if self.count_open_positions() >= MAX_OPEN_POSITIONS:
+            return None
 
         # 反向冷却：平仓后短时间内不允许反向开仓
         cd = self.state.get("cooldowns", {}).get(symbol)
@@ -257,9 +293,127 @@ class PaperTrader:
             group_name=group_name,
             status="OPEN",
             entry_funding_pct=funding_pct,
+            base_notional=notional,
         )
         self.state["positions"].append(asdict(pos))
         self.save()
+        return pos
+
+    @staticmethod
+    def _float_pct(pos: "Position", price: float) -> float:
+        if pos.entry_price <= 0:
+            return 0.0
+        if pos.direction == "LONG":
+            return (price - pos.entry_price) / pos.entry_price * 100.0
+        return (pos.entry_price - price) / pos.entry_price * 100.0
+
+    def _total_open_notional(self, exclude_symbol: Optional[str] = None) -> float:
+        total = 0.0
+        for p in self.state["positions"]:
+            if p["status"] != "OPEN":
+                continue
+            if exclude_symbol is not None and p["symbol"] == exclude_symbol:
+                continue
+            total += float(p.get("notional", 0.0))
+        return total
+
+    def _replace_position_by_symbol(self, pos: "Position") -> None:
+        for i, p in enumerate(self.state["positions"]):
+            if p["symbol"] == pos.symbol and p["status"] == "OPEN":
+                self.state["positions"][i] = asdict(pos)
+                return
+
+    def _try_add_position(
+        self,
+        existing_raw: dict,
+        price: float,
+        regime: Optional[str],
+        sl_pct: Optional[float],
+        is_signal_add: bool,
+    ) -> Optional[Position]:
+        """尝试对已有同向持仓加仓（金字塔）。
+
+        条件：浮盈 ≥ ADD_PNL_PCT、加仓次数 < ADD_MAX_TIMES、加仓间隔达标、总敞口不超上限。
+        来源：is_signal_add=True 新顺向强信号（模块A）；False 回调加仓（模块C，由 check_positions 调）。
+        成功返回加仓后的 Position（带 _is_add 临时标记），否则 None。
+        """
+        if not ENABLE_PYRAMID:
+            return None
+        pos = Position(**existing_raw)
+        if pos.remaining_qty <= 0:
+            return None
+        if pos.add_count >= ADD_MAX_TIMES:
+            return None
+
+        fp = self._float_pct(pos, price)
+        if is_signal_add:
+            # 信号加仓：要求当前浮盈达标
+            if fp < ADD_PNL_PCT:
+                return None
+        else:
+            # 回调加仓：依据峰值浮盈判断，当前仍须处于盈利（不追亏损摊平）
+            if pos.peak_float_pct < ADD_PNL_PCT or fp <= 0:
+                return None
+
+        now_ts = int(time.time())
+        if pos.last_add_ts > 0 and (now_ts - pos.last_add_ts) < ADD_MIN_INTERVAL_SECONDS:
+            return None
+
+        # 回调加仓额外约束：价格需低于(做多)/高于(做空)上次加仓价，确保是回踩而非追高
+        if not is_signal_add and pos.last_add_price > 0:
+            if pos.direction == "LONG" and price >= pos.last_add_price:
+                return None
+            if pos.direction == "SHORT" and price <= pos.last_add_price:
+                return None
+
+        base = pos.base_notional or pos.notional
+        add_notional = base * (ADD_RATIO ** (pos.add_count + 1))
+        if add_notional <= 0:
+            return None
+
+        # 总敞口上限
+        balance = self.state["balance"]
+        others = self._total_open_notional(exclude_symbol=pos.symbol)
+        if others + pos.notional + add_notional > MAX_TOTAL_NOTIONAL_MULT * max(balance, 1e-9):
+            return None
+
+        add_qty = add_notional / price
+        new_remaining = pos.remaining_qty + add_qty
+        # 按剩余仓位加权平均成本
+        pos.entry_price = (pos.entry_price * pos.remaining_qty + price * add_qty) / new_remaining
+        pos.remaining_qty = new_remaining
+        pos.quantity += add_qty
+        pos.notional += add_notional
+        pos.add_count += 1
+        pos.last_add_ts = now_ts
+        pos.last_add_price = price
+
+        # 止损上移：基于新均价，且只收紧（不放大风险）
+        sl_use = sl_pct if (sl_pct is not None and sl_pct > 0) else DEFAULT_SL_PCT
+        if pos.direction == "LONG":
+            pos.stop_loss = max(pos.stop_loss, pos.entry_price * (1 - sl_use / 100.0))
+        else:
+            pos.stop_loss = min(pos.stop_loss, pos.entry_price * (1 + sl_use / 100.0))
+
+        # 止盈按新均价重算
+        strength = self._signal_strength(regime, pos.direction)
+        tp1_pct, tp2_pct = self._tp_levels(strength)
+        if pos.direction == "LONG":
+            pos.tp1_price = pos.entry_price * (1 + tp1_pct / 100.0)
+            pos.take_profit = pos.entry_price * (1 + tp2_pct / 100.0)
+        else:
+            pos.tp1_price = pos.entry_price * (1 - tp1_pct / 100.0)
+            pos.take_profit = pos.entry_price * (1 - tp2_pct / 100.0)
+
+        # 已做过第一档止盈的，止损确保不低于新均价（保本）
+        if pos.tp1_done:
+            if pos.direction == "LONG":
+                pos.stop_loss = max(pos.stop_loss, pos.entry_price)
+            else:
+                pos.stop_loss = min(pos.stop_loss, pos.entry_price)
+
+        self._replace_position_by_symbol(pos)
+        pos._is_add = True  # 临时标记，供调用方区分加仓消息（不持久化）
         return pos
 
     # ------------------------------------------------------------------ #
@@ -269,16 +423,19 @@ class PaperTrader:
         self,
         price_map: dict[str, float],
         funding_map: Optional[dict[str, float]] = None,
-    ) -> list[dict]:
-        """检查所有持仓，处理移动止损、分批止盈、最终止损/止盈。
+    ) -> tuple[list[dict], list[dict]]:
+        """检查所有持仓：移动止损、回调加仓、分批止盈、最终止损/止盈。
 
-        返回本次平仓记录列表（含部分平仓）。
+        返回 (closed, added)：
+          closed —— 本次平仓记录（含部分平仓）
+          added  —— 本次回调加仓记录（模块C）
         """
         if funding_map is None:
             funding_map = {}
         now_str = self._utc_now()
 
         closed: list[dict] = []
+        added: list[dict] = []
         remaining: list[dict] = []
 
         for raw in self.state["positions"]:
@@ -292,8 +449,34 @@ class PaperTrader:
                 remaining.append(raw)
                 continue
 
+            # 更新浮盈峰值（用于回调加仓判断）
+            fp = self._float_pct(pos, price)
+            if fp > pos.peak_float_pct:
+                pos.peak_float_pct = fp
+
             # 1) 移动止损：更新 stop_loss / trailing_price
             self._apply_trailing(pos, price)
+
+            # 1.5) 回调加仓（模块C）：曾盈利≥ADD_PNL_PCT，当前回撤到盈利带，且未破止损
+            if (ENABLE_PULLBACK_ADD and ENABLE_PYRAMID
+                    and pos.add_count < ADD_MAX_TIMES
+                    and pos.peak_float_pct >= ADD_PNL_PCT
+                    and 0 < fp <= PULLBACK_ADD_MAX_FLOAT
+                    and fp >= PULLBACK_ADD_MIN_FLOAT
+                    and not self._stop_hit(pos, price)):
+                add_pos = self._try_add_position(asdict(pos), price, None, None, is_signal_add=False)
+                if add_pos is not None:
+                    added.append({
+                        "symbol": add_pos.symbol,
+                        "direction": add_pos.direction,
+                        "price": round(price, 8),
+                        "avg_price": round(add_pos.entry_price, 8),
+                        "add_index": add_pos.add_count,
+                        "notional": round(add_pos.notional, 4),
+                        "stop_loss": round(add_pos.stop_loss, 8),
+                        "group_name": add_pos.group_name,
+                    })
+                    pos = add_pos
 
             # 2) 分批止盈第一档
             if ENABLE_PARTIAL_TP and not pos.tp1_done and pos.remaining_qty > 0:
@@ -317,13 +500,13 @@ class PaperTrader:
                         closed.append(closed_rec)
                     continue  # 已平仓，不入 remaining
 
-            # 未触发平仓，保留（可能已更新 stop_loss）
+            # 未触发平仓，保留（可能已更新 stop_loss / 加仓）
             remaining.append(asdict(pos))
 
         self.state["positions"] = remaining
-        if closed:
+        if closed or added:
             self.save()
-        return closed
+        return closed, added
 
     def _apply_trailing(self, pos: Position, price: float) -> None:
         """根据当前价格更新移动止损（只收紧，不放宽）。"""
@@ -360,6 +543,12 @@ class PaperTrader:
         if pos.direction == "LONG":
             return price >= pos.tp1_price
         return price <= pos.tp1_price
+
+    @staticmethod
+    def _stop_hit(pos: Position, price: float) -> bool:
+        if pos.direction == "LONG":
+            return price <= pos.stop_loss
+        return price >= pos.stop_loss
 
     def _final_exit_reason(self, pos: Position, price: float) -> Optional[str]:
         if pos.direction == "LONG":
