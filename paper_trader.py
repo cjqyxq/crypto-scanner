@@ -80,6 +80,9 @@ class Position:
     # 资金费率
     entry_funding_pct: Optional[float] = None
 
+    # 已实现盈亏累计（含分批止盈的第一档部分平仓盈亏），用于完整记录单笔总盈亏
+    realized_pnl: float = 0.0
+
     def __post_init__(self):
         if self.remaining_qty is None:
             self.remaining_qty = self.quantity
@@ -394,7 +397,8 @@ class PaperTrader:
             if not pos.trailing_active or be_price < pos.stop_loss:
                 pos.stop_loss = be_price
 
-        # 累计余额（部分平仓的盈亏）
+        # 累计该笔已实现盈亏（用于最终完整记录）与账户余额
+        pos.realized_pnl += pnl_usdt
         self.state["balance"] = round(self.state["balance"] + pnl_usdt, 4)
 
         return {
@@ -429,13 +433,17 @@ class PaperTrader:
                 funding_pnl = pos.remaining_qty * pos.entry_price * sign * (funding_exit / 100.0) * (hours / 8.0)
                 pnl_usdt += funding_pnl
 
+        # 该笔总盈亏 = 已实现(分批止盈部分) + 剩余仓位盈亏(+资金费估算)
+        total_pnl = pos.realized_pnl + pnl_usdt
+
         pos.status = "CLOSED"
         pos.exit_price = price
         pos.exit_time = now_str
-        pos.pnl_usdt = round(pnl_usdt, 4)
-        pos.pnl_pct = round((pnl_usdt / (pos.entry_price * pos.quantity)) * 100, 4) if pos.entry_price > 0 else 0.0
+        pos.pnl_usdt = round(total_pnl, 4)
+        pos.pnl_pct = round((total_pnl / (pos.entry_price * pos.quantity)) * 100, 4) if pos.entry_price > 0 else 0.0
         pos.close_reason = reason
 
+        # 余额只增剩余部分的盈亏（分批止盈部分已在 _close_partial 累加过）
         self.state["balance"] = round(self.state["balance"] + pnl_usdt, 4)
         self.state["history"].append(asdict(pos))
 
