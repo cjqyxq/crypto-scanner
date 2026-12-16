@@ -59,6 +59,14 @@ SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "5.0"))         # 止损百分比上�
 SCAN_ALL = _env_bool("SCAN_ALL", "true")                   # 全市场扫描（所有可交易 USDT 永续）
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))  # 24h成交额下限(USDT)，0=不过滤
 
+# ---- 急跌中继 / 死猫跳 噪音过滤 ----
+TREND_REQUIRE_ALIGN = _env_bool("TREND_REQUIRE_ALIGN", "true")  # 要求 1h EMA20/EMA50 多头(做多)或空头(做空)排列
+BODY_RATIO_MIN = float(os.getenv("BODY_RATIO_MIN", "0.5"))      # 触发K线实体占比下限（过滤长影线诱多/诱空针）
+OI_MIN_INCREASE_PCT = float(os.getenv("OI_MIN_INCREASE_PCT", "1.0"))  # 强信号要求的最小 OI 增量(%)
+DRAWDOWN_LOOKBACK = int(os.getenv("DRAWDOWN_LOOKBACK", "48"))   # 回看 1h K线数量（48=2天）
+DRAWDOWN_PCT = float(os.getenv("DRAWDOWN_PCT", "6.0"))          # 近期自高点跌幅超过此值 -> 屏蔽急涨(做多)
+RUNUP_PCT = float(os.getenv("RUNUP_PCT", "6.0"))                # 近期自低点涨幅超过此值 -> 屏蔽急跌(做空)
+
 
 @dataclass(frozen=True)
 class GroupConfig:
@@ -213,31 +221,64 @@ def fetch_quote_volumes(client: httpx.Client) -> dict[str, float]:
     return volumes
 
 
-def fetch_trend(client: httpx.Client, symbol: str) -> str:
-    """用 1h K 线的 EMA 判断大周期趋势方向，返回 'up' / 'down'。失败默认 'up' 以放行。"""
+def _ema(values: list[float], period: int) -> float:
+    if not values:
+        return 0.0
+    k = 2.0 / (period + 1)
+    ema = values[0]
+    for v in values[1:]:
+        ema = v * k + ema * (1 - k)
+    return ema
+
+
+def fetch_market_context(client: httpx.Client, symbol: str) -> dict:
+    """获取大周期(1h)市场结构：EMA20/EMA50 多空排列 + 近期回撤/涨幅。
+
+    返回字段：
+      bullish / bearish: EMA20 与 EMA50 排列方向（且 Close 站上/跌破 EMA50）
+      drawdown_pct: 近 DRAWDOWN_LOOKBACK 根 1h K 线自最高点的跌幅(%)
+      runup_pct:    自最低点的涨幅(%)
+    拉取失败时返回中性值（放行）。
+    """
+    neutral = {"bullish": True, "bearish": True, "drawdown_pct": 0.0, "runup_pct": 0.0,
+               "ema20": 0.0, "ema50": 0.0, "last": 0.0}
     try:
         resp = client.get(
             f"{BINANCE_FAPI}/fapi/v1/klines",
-            params={"symbol": symbol, "interval": "1h", "limit": 50},
+            params={"symbol": symbol, "interval": "1h", "limit": max(60, DRAWDOWN_LOOKBACK + 2)},
         )
         resp.raise_for_status()
-        closes = [float(k[4]) for k in resp.json()]
+        ks = resp.json()
+        closes = [float(k[4]) for k in ks]
+        highs = [float(k[2]) for k in ks]
+        lows = [float(k[3]) for k in ks]
         if len(closes) < 2:
-            return "up"
-        ema = closes[0]
-        k = 2.0 / (TREND_EMA_PERIOD + 1)
-        for c in closes[1:]:
-            ema = c * k + ema * (1 - k)
-        return "up" if closes[-1] >= ema else "down"
+            return neutral
+        last = closes[-1]
+        ema20 = _ema(closes, 20)
+        ema50 = _ema(closes, 50)
+        recent_high = max(highs[-DRAWDOWN_LOOKBACK:])
+        recent_low = min(lows[-DRAWDOWN_LOOKBACK:])
+        drawdown_pct = ((recent_high - last) / recent_high * 100.0) if recent_high > 0 else 0.0
+        runup_pct = ((last - recent_low) / recent_low * 100.0) if recent_low > 0 else 0.0
+        return {
+            "bullish": ema20 > ema50 and last > ema50,
+            "bearish": ema20 < ema50 and last < ema50,
+            "drawdown_pct": drawdown_pct,
+            "runup_pct": runup_pct,
+            "ema20": ema20,
+            "ema50": ema50,
+            "last": last,
+        }
     except Exception:
-        return "up"
+        return neutral
 
 
 def is_strong_signal(hit: dict) -> bool:
-    """强信号：放量（vol_ratio >= STRONG_VOL_RATIO）且 OI 明显上升（同向增仓）。"""
+    """强信号：放量（vol_ratio >= STRONG_VOL_RATIO）且 OI 明显上升（同向增仓，过滤空头回补）。"""
     if not STRONG_ONLY:
         return True
-    oi_th = hit.get("oi_threshold", 1.0)
+    oi_th = max(hit.get("oi_threshold", 1.0), OI_MIN_INCREASE_PCT)
     return hit["vol_ratio"] >= STRONG_VOL_RATIO and hit["oi_delta_pct"] >= oi_th
 
 
@@ -339,6 +380,12 @@ def inspect_symbol(
         atr_pct = (atr / last_close * 100.0) if last_close > 0 else 0.0
         sl_pct = min(max(atr_pct * ATR_SL_MULT, SL_MIN_PCT), SL_MAX_PCT)
 
+        # 触发 K 线实体占比（|close-open| / (high-low)），用于过滤长上影/下影的诱多诱空针
+        last_k = klines[-1]
+        k_open = float(last_k[1]); k_high = float(last_k[2]); k_low = float(last_k[3]); k_close = float(last_k[4])
+        k_range = k_high - k_low
+        body_ratio = (abs(k_close - k_open) / k_range) if k_range > 0 else 0.0
+
         # 2. 拉取最近2条5m持仓量历史
         oi_resp = client.get(
             f"{BINANCE_FAPI}/futures/data/openInterestHist",
@@ -375,6 +422,7 @@ def inspect_symbol(
                 "vol_ratio": vol_ratio,
                 "funding_pct": funding_pct,
                 "sl_pct": sl_pct,
+                "body_ratio": body_ratio,
                 "oi_threshold": cfg.oi_change_threshold_pct,
                 "regime": classify_signal(
                     "PUMP", oi_delta_pct, cfg.oi_change_threshold_pct,
@@ -543,18 +591,30 @@ def main() -> None:
             send_telegram(tg_client, msg)
             state[state_key] = {"ts": now, "price": hit["price"]}
 
-            # 3) 开仓过滤（提醒已发，开仓受限：过热 / 强信号 / 顺势）
+            # 3) 开仓过滤（提醒已发，开仓受限）：过热 / 长影线 / 强信号 / 趋势排列 / 中继回撤惩罚
             if hit["move_pct"] > OVERHEAT_PCT:
                 print(f"[跳过开仓] {hit['symbol']} 过热 {hit['move_pct']:.2f}% > {OVERHEAT_PCT}%")
+                continue
+            if hit.get("body_ratio", 1.0) < BODY_RATIO_MIN:
+                print(f"[跳过开仓] {hit['symbol']} 触发K线实体占比过低 {hit.get('body_ratio', 0):.2f} < {BODY_RATIO_MIN}（疑似影线诱多/诱空）")
                 continue
             if not is_strong_signal(hit):
                 print(f"[跳过开仓] {hit['symbol']} 非强信号（量比 {hit['vol_ratio']:.2f}x / OI {hit['oi_delta_pct']:+.2f}%）")
                 continue
             if TREND_FILTER:
-                trend = fetch_trend(tg_client, hit["symbol"])
-                want_trend = "up" if hit["direction"] == "PUMP" else "down"
-                if trend != want_trend:
-                    print(f"[跳过开仓] {hit['symbol']} 逆趋势（1h 趋势 {trend}，方向 {hit['direction']}）")
+                is_pump = hit["direction"] == "PUMP"
+                ctx = fetch_market_context(tg_client, hit["symbol"])
+                if TREND_REQUIRE_ALIGN:
+                    align_ok = ctx["bullish"] if is_pump else ctx["bearish"]
+                    if not align_ok:
+                        print(f"[跳过开仓] {hit['symbol']} 大周期未形成{'多头' if is_pump else '空头'}排列（EMA20/EMA50）")
+                        continue
+                # 前期急速反向惩罚：刚经历急跌屏蔽做多、刚经历急涨屏蔽做空（过滤死猫跳/中继回抽）
+                if is_pump and ctx["drawdown_pct"] >= DRAWDOWN_PCT:
+                    print(f"[跳过开仓] {hit['symbol']} 近期自高点已跌 {ctx['drawdown_pct']:.1f}% (≥{DRAWDOWN_PCT}%)，急涨疑似中继死猫跳，屏蔽做多")
+                    continue
+                if (not is_pump) and ctx["runup_pct"] >= RUNUP_PCT:
+                    print(f"[跳过开仓] {hit['symbol']} 近期自低点已涨 {ctx['runup_pct']:.1f}% (≥{RUNUP_PCT}%)，急跌疑似中继回吐，屏蔽做空")
                     continue
 
             # 4) 记录模拟开仓（多币种分散 + 反向冷却）
