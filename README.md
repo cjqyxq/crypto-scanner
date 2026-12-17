@@ -214,7 +214,7 @@ $env:SCAN_MODE="dump"; python scanner.py
 - **暴力启动豁免**：`ENABLE_IMPULSE_OVERRIDE=true` 时，触发暴力突破/跌破的强势启动可豁免逆大周期、中继回撤、逆结构三层拦截（否则这类信号在启动初期会被"1h 尚未转势/回撤过大/仍是旧结构"误杀）。
 - **启动放量豁免 OI 门槛**（A）：`ENABLE_LAUNCH_OI_OVERRIDE` 下，暴力/压缩启动成立时不再要求 OI≥`OI_MIN_INCREASE_PCT`（爆发首波 OI 常滞后，否则只能等 OI 确认后追高）。
 - **趋势中继放宽量比**（D）：已均线排列 + OI 同向增仓时，量比门槛降至 `TREND_VOL_RATIO`（默认 0.8），允许缩量回踩后再涨的趋势中继。
-- **止损后再入 + 回踩 EMA 入场**（C+E）：同向持仓因止损出局后 `REENTRY_WINDOW_SECONDS`（默认 2h）内，若仍均线排列且价格回踩至 EMA21 附近（±`PULLBACK_EMA_TOL_PCT`%），允许重新入场（豁免逆大周期/回撤/结构过滤）。
+- **止损后再入 + 回踩 EMA 入场**（C+E）：同向持仓因止损出局后 `REENTRY_WINDOW_SECONDS`（默认 2h）内，若**趋势未破**（做多 `EMA21>EMA50 且价>EMA50`，做空对称，允许回踩到 EMA9 下方）且价格回踩至 EMA21 附近（±`PULLBACK_EMA_TOL_PCT`%），允许重新入场（豁免逆大周期/回撤/结构过滤）。
 - 大周期趋势同向（`TREND_FILTER`，1h EMA20/EMA50）
 
 ### 2. 结构确认（摆动结构 HH/HL / LH/LL）

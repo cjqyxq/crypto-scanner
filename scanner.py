@@ -615,6 +615,8 @@ def inspect_symbol(
                 "body_ratio": body_ratio,
                 "ma_bull": ma_bull,
                 "ma_bear": ma_bear,
+                "trend_intact_long": bool(ema21 > ema50 and last_close > ema50),
+                "trend_intact_short": bool(ema21 < ema50 and last_close < ema50),
                 "launch_breakout": launch_info["launch_breakout"],
                 "launch_breakout_short": launch_info["launch_breakout_short"],
                 "impulse_long": launch_info["impulse_long"],
@@ -828,18 +830,24 @@ def main() -> None:
             )
             # C+E) 止损后趋势未破再入：同向止损出局 + 仍均线排列 + 回踩 EMA21 附近
             reentry_relax = False
-            if ENABLE_REENTRY and _aligned:
-                try:
-                    _stopped = trader.was_recently_stopped(hit["symbol"], hit["direction"], REENTRY_WINDOW_SECONDS)
-                except Exception:
-                    _stopped = False
-                if _stopped:
-                    _ema21_hit = hit.get("ema21") or 0.0
-                    _near_ema = True
-                    if ENABLE_PULLBACK_EMA_ENTRY and _ema21_hit > 0:
-                        _near_ema = abs(hit["price"] - _ema21_hit) / _ema21_hit * 100.0 <= PULLBACK_EMA_TOL_PCT
-                    if _near_ema:
-                        reentry_relax = True
+            if ENABLE_REENTRY:
+                # 再入趋势未破：优先用「EMA21>EMA50 且价>EMA50」（允许回踩到 EMA9 下方）；
+                # 兼容旧信号字段，回落到 5m 多头/空头排列
+                _reentry_trend = hit.get("trend_intact_long") if _is_pump_dir else hit.get("trend_intact_short")
+                if _reentry_trend is None:
+                    _reentry_trend = hit.get("ma_bull") if _is_pump_dir else hit.get("ma_bear")
+                if _reentry_trend:
+                    try:
+                        _stopped = trader.was_recently_stopped(hit["symbol"], hit["direction"], REENTRY_WINDOW_SECONDS)
+                    except Exception:
+                        _stopped = False
+                    if _stopped:
+                        _ema21_hit = hit.get("ema21") or 0.0
+                        _near_ema = True
+                        if ENABLE_PULLBACK_EMA_ENTRY and _ema21_hit > 0:
+                            _near_ema = abs(hit["price"] - _ema21_hit) / _ema21_hit * 100.0 <= PULLBACK_EMA_TOL_PCT
+                        if _near_ema:
+                            reentry_relax = True
             # 暴力启动豁免 或 止损后再入（趋势未破）：放过逆大周期/回撤/结构拦截
             impulse_override = bool(ENABLE_IMPULSE_OVERRIDE and (_impulse or reentry_relax))
 
