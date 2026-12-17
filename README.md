@@ -15,7 +15,7 @@ Binance USDT 永续合约双向急涨 / 急跌扫描器（带 500 USDT 模拟交
 - **动态最大杠杆**：开仓时通过 Binance `leverageBracket` 接口查询该币种最大可用杠杆（查询失败回退到备用杠杆）
 - **ATR 长窗口止损 + 风险预算**：止损按较长周期 ATR 放宽（高波动币给更大空间），并按风险预算自适应缩放仓位，单笔风险固定（默认 1.5% 账户）。
 - **摆动结构(HH/HL/LH/LL)**：识别更高的高点/更高的低点或更低的高点/更低的低点，逆结构拦截（做多拒下跌结构、做空拒上涨结构）。
-- **5m 多均线启动确认**：要求 EMA9>EMA21>EMA50（多头）或反向（空头），价站上/站下相应均线，与放量一起作为启动信号。
+- **5m 多均线启动确认（三通道 + 多空对称）**：①已多头/空头排列；②压缩突破/跌破（均线粘合 + 放量突破/跌破 + 金叉/死叉 + MACD）；③暴力突破/跌破（无横盘，放量≥3x + 大实体 + 穿越均线群），可豁免逆势/回撤/结构拦截。
 
 ## 项目结构
 
@@ -97,6 +97,10 @@ cp .env.example .env     # Linux/macOS
 | `SQUEEZE_RANGE_PCT` | 压缩窗口振幅上限(%) | `3.0` |
 | `BREAKOUT_VOL_RATIO` | 突破放量量比 | `2.5` |
 | `ENABLE_MACD_CONFIRM` | MACD 动量确认 | `true` |
+| `ENABLE_IMPULSE` | 暴力突破/跌破通道（无横盘直接放量+大实体穿越均线群） | `true` |
+| `IMPULSE_VOL_RATIO` | 暴力启动放量倍数 | `3.0` |
+| `IMPULSE_BODY_RATIO` | 暴力启动实体占比下限 | `0.6` |
+| `ENABLE_IMPULSE_OVERRIDE` | 暴力启动豁免逆大周期/回撤/结构拦截 | `true` |
 | `MAX_OPEN_POSITIONS` | 同时最多持仓数（多币种分散） | `3` |
 | `REVERSE_COOLDOWN_SECONDS` | 同币种反向开仓冷却秒数 | `1800` |
 | `SCAN_ALL` | 全市场扫描所有可交易 USDT 永续（覆盖新币） | `true` |
@@ -200,7 +204,8 @@ $env:SCAN_MODE="dump"; python scanner.py
 
 ### 1. 启动识别（5m 开仓）
 - 放量 + 实体放大（`STRONG_VOL_RATIO`、`BODY_RATIO_MIN`）
-- **多均线启动（双通道，PUMP）**：做多满足任一即可——①已多头排列 `EMA9>EMA21>EMA50` 且价站上；②**压缩突破**：均线粘合(≤`MA_SQUEEZE_PCT`) + 放量突破(量比≥`BREAKOUT_VOL_RATIO`) + MA9上穿MA20 + MACD柱翻多放大（`ENABLE_LAUNCH_DUAL`、`ENABLE_MACD_CONFIRM`）。后者专抓"长期横盘均线粘合后突然放量拉升"的启动第一波（NOT/EDEN 类）。
+- **多均线启动（三通道 + 多空对称）**：做多满足任一即可——①已多头排列 `EMA9>EMA21>EMA50` 且价站上；②**压缩突破**：均线粘合(≤`MA_SQUEEZE_PCT`) + 放量突破(量比≥`BREAKOUT_VOL_RATIO`) + MA9上穿MA20 + MACD柱翻多放大（`ENABLE_LAUNCH_DUAL`、`ENABLE_MACD_CONFIRM`），专抓"长期横盘均线粘合后突然放量拉升"的启动第一波；③**暴力突破**：放量≥`IMPULSE_VOL_RATIO` + 实体≥`IMPULSE_BODY_RATIO` + 一次性站上 EMA9/EMA21/EMA50 + 均线金叉 + MACD翻多，专抓"无横盘直接暴力拉升"（`ENABLE_IMPULSE`）。做空完全对称（`ma_bear` / `launch_breakout_short` / `impulse_short`）。
+- **暴力启动豁免**：`ENABLE_IMPULSE_OVERRIDE=true` 时，触发暴力突破/跌破的强势启动可豁免逆大周期、中继回撤、逆结构三层拦截（否则这类信号在启动初期会被"1h 尚未转势/回撤过大/仍是旧结构"误杀）。
 - 大周期趋势同向（`TREND_FILTER`，1h EMA20/EMA50）
 
 ### 2. 结构确认（摆动结构 HH/HL / LH/LL）
