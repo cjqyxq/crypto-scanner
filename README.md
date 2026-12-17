@@ -113,6 +113,9 @@ cp .env.example .env     # Linux/macOS
 | `ROLL_LOCK_PCT` | 滚仓后止损锁到 均价×(1±此值%) | `0.5` |
 | `ROLL_LADDER` / `ROLL_LADDER_HIGH_PCT` / `ROLL_LOCK_HIGH_PCT` | 阶梯锁利（浮盈≥高档→更高锁利） | `true` / `4.0` / `2.0` |
 | `ROLL_MIN_GAP_PCT` | 止损距加仓价最小间距(%) | `0.8` |
+| `TREND_ALIGN_STRICT` | P0 顺势铁律：逆 1h 趋势一律不开仓（不被豁免） | `true` |
+| `ENABLE_BIAS_FILTER` / `MAX_BIAS_PCT` | P1 乖离率防追高/追低（距 EMA21 超此值不开仓） | `true` / `2.5` |
+| `ENABLE_LOSS_COOLDOWN` / `LOSS_COOLDOWN_SECONDS` | P1 亏损冷却：单笔亏损后同币种冷却(秒) | `true` / `3600` |
 | `MAX_OPEN_POSITIONS` | 同时最多持仓数（多币种分散） | `3` |
 | `REVERSE_COOLDOWN_SECONDS` | 同币种反向开仓冷却秒数 | `1800` |
 | `SCAN_ALL` | 全市场扫描所有可交易 USDT 永续（覆盖新币） | `true` |
@@ -162,6 +165,9 @@ $env:SCAN_MODE="dump"; python scanner.py
 - **强信号过滤**：仅当 OI 同向上升（≥ `OI_MIN_INCREASE_PCT`，过滤空头回补）且放量（量比 ≥ `STRONG_VOL_RATIO`）才开仓
 - **趋势排列过滤**：要求 1h `EMA20/EMA50` 形成多头（做多）/空头（做空）排列，逆大周期不开仓
 - **中继回撤惩罚**：近期自高点跌幅 ≥ `DRAWDOWN_PCT` 时屏蔽做多（防死猫跳）；近期自低点涨幅 ≥ `RUNUP_PCT` 时屏蔽做空
+- **顺势铁律(P0)**：逆大周期一律不开仓——做多要求 1h 非空头排列、做空要求 1h 非多头排列，且**不被暴力启动/再入豁免**（`TREND_ALIGN_STRICT`）
+- **回踩确认(P1)**：价格距 EMA21 乖离 > `MAX_BIAS_PCT` 视为追高/追低，不开仓、等回踩/反抽确认（`ENABLE_BIAS_FILTER`）
+- **亏损冷却(P1)**：单笔亏损平仓后，该币种在 `LOSS_COOLDOWN_SECONDS` 内无论方向都不开新仓（`ENABLE_LOSS_COOLDOWN`），避免连续方向性收割
 
 ## 急跌中继 / 死猫跳噪音过滤
 

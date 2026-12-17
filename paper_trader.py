@@ -72,6 +72,9 @@ ROLL_MIN_GAP_PCT = float(os.getenv("ROLL_MIN_GAP_PCT", "0.8"))     # 止损距�
 # 多币种分散与反向冷却
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
 REVERSE_COOLDOWN_SECONDS = int(os.getenv("REVERSE_COOLDOWN_SECONDS", "1800"))  # 同币种反向开仓冷却
+# 亏损冷却：单笔亏损平仓后，该币种冷却一段时间，避免连续方向性收割（如"做多止损后立刻反手做空又被打"）
+ENABLE_LOSS_COOLDOWN = _parse_bool_env("ENABLE_LOSS_COOLDOWN", "true")
+LOSS_COOLDOWN_SECONDS = int(os.getenv("LOSS_COOLDOWN_SECONDS", "3600"))  # 亏损后同币种冷却(秒)
 
 
 @dataclass
@@ -136,6 +139,7 @@ class PaperTrader:
                 data.setdefault("positions", [])
                 data.setdefault("history", [])
                 data.setdefault("cooldowns", {})
+                data.setdefault("loss_cooldowns", {})
                 return data
             except Exception:
                 pass
@@ -145,6 +149,7 @@ class PaperTrader:
             "positions": [],
             "history": [],
             "cooldowns": {},
+            "loss_cooldowns": {},
         }
 
     def save(self) -> None:
@@ -287,6 +292,12 @@ class PaperTrader:
         if cd:
             elapsed = int(time.time()) - int(cd.get("ts", 0))
             if elapsed < REVERSE_COOLDOWN_SECONDS and cd.get("direction") != trade_dir:
+                return None
+
+        # 亏损冷却：该币种近期亏损平仓 -> 冷却期内无论方向都不开新仓
+        if ENABLE_LOSS_COOLDOWN:
+            lts = int(self.state.get("loss_cooldowns", {}).get(symbol, 0))
+            if lts and (int(time.time()) - lts) < LOSS_COOLDOWN_SECONDS:
                 return None
 
         balance = self.state["balance"]
@@ -804,6 +815,9 @@ class PaperTrader:
             "ts": int(time.time()),
             "direction": pos.direction,
         }
+        # 亏损冷却：本笔总盈亏为负 -> 记录该币种亏损时间，冷却期内禁止再开仓
+        if total_pnl < 0:
+            self.state.setdefault("loss_cooldowns", {})[pos.symbol] = int(time.time())
 
         return {
             "symbol": pos.symbol,

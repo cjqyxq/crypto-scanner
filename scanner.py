@@ -92,6 +92,12 @@ REENTRY_WINDOW_SECONDS = int(os.getenv("REENTRY_WINDOW_SECONDS", "7200"))  # C: 
 ENABLE_PULLBACK_EMA_ENTRY = _env_bool("ENABLE_PULLBACK_EMA_ENTRY", "true") # E: 回踩 EMA21 附近再入
 PULLBACK_EMA_TOL_PCT = float(os.getenv("PULLBACK_EMA_TOL_PCT", "1.5"))     # E: 价格距 EMA21 容差(%)
 
+# ---- P0：大周期顺势铁律（逆 1h 趋势一律不开仓，不被暴力启动/再入豁免）----
+TREND_ALIGN_STRICT = _env_bool("TREND_ALIGN_STRICT", "true")  # 做多须非1h空头、做空须非1h多头，且不可豁免
+# ---- P1：回踩确认入场（乖离率防追高/追低）----
+ENABLE_BIAS_FILTER = _env_bool("ENABLE_BIAS_FILTER", "true")  # 价格距 EMA21 乖离过大则不开仓（等回踩/反抽）
+MAX_BIAS_PCT = float(os.getenv("MAX_BIAS_PCT", "2.5"))        # 乖离率上限(%)，超过视为追高/追低
+
 # ---- 监控范围 ----
 SCAN_ALL = _env_bool("SCAN_ALL", "true")                   # 全市场扫描（所有可交易 USDT 永续）
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))  # 24h成交额下限(USDT)，0=不过滤
@@ -475,8 +481,9 @@ def inspect_symbol(
             _buf = STRUCT_STOP_BUFFER_ATR * atr
             _struct_long = (last_close - (_swing_low - _buf)) / last_close * 100.0
             _struct_short = ((_swing_high + _buf) - last_close) / last_close * 100.0
-            # 结构止损过宽时按 ATR 倍数上限收敛，避免止损失真
-            _cap = max(atr_pct * STRUCT_STOP_MAX_MULT, SL_MIN_PCT)
+            # 结构止损按真实摆动距离放宽（高波动币给足空间），仅受 SL_MAX_PCT 上限约束，
+            # 不再用（可能很小的）ATR 倍数收敛，避免暴涨暴跌币止损被压到 1~2% 被正常回踩扫掉
+            _cap = SL_MAX_PCT
             _struct_long = min(_struct_long, _cap)
             _struct_short = min(_struct_short, _cap)
             sl_pct_long = min(max(max(atr_sl_pct, _struct_long), SL_MIN_PCT), SL_MAX_PCT)
@@ -878,6 +885,16 @@ def main() -> None:
                 print(f"[跳过开仓] {hit['symbol']} 触发K线实体占比过低 {hit.get('body_ratio', 0):.2f} < {BODY_RATIO_MIN}（疑似影线诱多/诱空）")
                 continue
 
+            # P1：回踩确认——价格距 EMA21 乖离过大视为追高/追低，等待回踩再入场
+            if ENABLE_BIAS_FILTER:
+                _ema21_bias = hit.get("ema21") or 0.0
+                if _ema21_bias > 0:
+                    _bias = (hit["price"] - _ema21_bias) / _ema21_bias * 100.0
+                    _bias_dir = _bias if _is_pump_dir else -_bias
+                    if _bias_dir > MAX_BIAS_PCT:
+                        print(f"[跳过开仓] {hit['symbol']} 乖离过大 {_bias_dir:.2f}% > {MAX_BIAS_PCT}%（{'追高' if _is_pump_dir else '追低'}，等回踩确认）")
+                        continue
+
             # A) 启动放量豁免 OI 门槛：放量+大实体+站上/下均线群即为启动，OI 可滞后
             launch_oi_override = bool(ENABLE_LAUNCH_OI_OVERRIDE and (_launch or _impulse))
             if not (is_strong_signal(hit) or launch_oi_override or trend_relax or reentry_relax):
@@ -885,6 +902,12 @@ def main() -> None:
                 continue
             if TREND_FILTER:
                 ctx = hit.get("_ctx") or fetch_market_context(tg_client, hit["symbol"])
+                # P0：顺势铁律——逆大周期一律不开仓（不被暴力启动/再入豁免）
+                if TREND_ALIGN_STRICT:
+                    adverse = ctx["bearish"] if _is_pump_dir else ctx["bullish"]
+                    if adverse:
+                        print(f"[跳过开仓] {hit['symbol']} 逆大周期（1h{'空头' if _is_pump_dir else '多头'}），顺势铁律拦截{'做多' if _is_pump_dir else '做空'}")
+                        continue
                 if TREND_REQUIRE_ALIGN and not impulse_override and not trend_relax:
                     align_ok = ctx["bullish"] if _is_pump_dir else ctx["bearish"]
                     if not align_ok:
