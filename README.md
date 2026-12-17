@@ -107,6 +107,12 @@ cp .env.example .env     # Linux/macOS
 | `ENABLE_TREND_VOL_RELAX` / `TREND_VOL_RATIO` | 趋势中继放宽量比（已均线排列可缩量至 0.8x） | `true` / `0.8` |
 | `ENABLE_REENTRY` / `REENTRY_WINDOW_SECONDS` | 止损后趋势未破可再入（同向，窗口 2h） | `true` / `7200` |
 | `ENABLE_PULLBACK_EMA_ENTRY` / `PULLBACK_EMA_TOL_PCT` | 回踩 EMA21 附近再入容差(%) | `true` / `1.5` |
+| `ENABLE_ROLL` | 趋势滚仓（回踩锁利式加仓） | `true` |
+| `ROLL_TRIGGER_PROFIT_PCT` | 整体浮盈≥此值才滚仓(%) | `2.0` |
+| `ROLL_RISK_FROM_PROFIT_PCT` | 加仓最大亏损≤浮盈×此比例(%) | `50` |
+| `ROLL_LOCK_PCT` | 滚仓后止损锁到 均价×(1±此值%) | `0.5` |
+| `ROLL_LADDER` / `ROLL_LADDER_HIGH_PCT` / `ROLL_LOCK_HIGH_PCT` | 阶梯锁利（浮盈≥高档→更高锁利） | `true` / `4.0` / `2.0` |
+| `ROLL_MIN_GAP_PCT` | 止损距加仓价最小间距(%) | `0.8` |
 | `MAX_OPEN_POSITIONS` | 同时最多持仓数（多币种分散） | `3` |
 | `REVERSE_COOLDOWN_SECONDS` | 同币种反向开仓冷却秒数 | `1800` |
 | `SCAN_ALL` | 全市场扫描所有可交易 USDT 永续（覆盖新币） | `true` |
@@ -181,6 +187,18 @@ $env:SCAN_MODE="dump"; python scanner.py
 - **加仓间隔**：两次加仓至少间隔 `ADD_MIN_INTERVAL_SECONDS`（默认 600 秒）。
 
 > 设计原则：只在盈利上加仓、加仓量递减、止损随之上移、总敞口封顶——即"正金字塔"纪律，避免越涨越加（倒金字塔）导致回撤放大。
+
+## 趋势滚仓（锁利式）
+
+趋势良好时，价格回踩但整体仍盈利（≥`ROLL_TRIGGER_PROFIT_PCT`），可“滚仓”：在回踩支撑处加仓，并把止损上移到锁利线，把新增风险压缩到“浮盈的 ROLL_RISK_FROM_PROFIT_PCT%”以内。
+
+- **触发**：整体浮盈 ≥ `ROLL_TRIGGER_PROFIT_PCT`（默认 2%）且从峰值回踩，加仓次数未达 `ADD_MAX_TIMES`。
+- **锁利阶梯**：滚仓后止损上移到 `加仓后均价 × (1±ROLL_LOCK_PCT%)`；浮盈≥`ROLL_LADDER_HIGH_PCT`（4%）时升级为 `ROLL_LOCK_HIGH_PCT`（2%）。即“赚2%锁0.5%，赚4%锁2%”。
+- **结构避让**：止损不得高于（做多）/不得低于（做空）“加仓价±ROLL_MIN_GAP_PCT%”，即下方留一点回踩空间；若回踩过深导致止损上不了锁利线，**宁可不滚仓**。
+- **利润风险预算**：新增仓位的最大亏损 ≤ 浮盈 × `ROLL_RISK_FROM_PROFIT_PCT%`（默认50%），即使新加部分全被扫，整体仍净盈利。
+- **加仓间隔**：两次滚仓至少间隔 `ADD_MIN_INTERVAL_SECONDS`；加仓量遵循 `ADD_RATIO` 递减，受总敞口 `MAX_TOTAL_NOTIONAL_MULT` 封顶。
+
+> 核心：滚仓只在"整体仍盈利且止损能锁在保本之上"的前提下进行，保证新增风险被已有浮盈完全覆盖。
 
 通过过滤后的建仓规则：
 

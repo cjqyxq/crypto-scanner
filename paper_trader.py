@@ -59,6 +59,16 @@ PULLBACK_ADD_MIN_FLOAT = float(os.getenv("PULLBACK_ADD_MIN_FLOAT", "0.3"))  # �
 PULLBACK_ADD_MAX_FLOAT = float(os.getenv("PULLBACK_ADD_MAX_FLOAT", "1.0"))  # 回调后浮盈带上限(%)
 ADD_MIN_INTERVAL_SECONDS = int(os.getenv("ADD_MIN_INTERVAL_SECONDS", "600"))  # 两次加仓最小间隔
 
+# ---- 趋势滚仓（用利润换仓位，锁利式加仓）----
+ENABLE_ROLL = _parse_bool_env("ENABLE_ROLL", "true")               # 启用回踩滚仓
+ROLL_TRIGGER_PROFIT_PCT = float(os.getenv("ROLL_TRIGGER_PROFIT_PCT", "2.0"))   # 整体浮盈≥此值才滚仓
+ROLL_RISK_FROM_PROFIT_PCT = float(os.getenv("ROLL_RISK_FROM_PROFIT_PCT", "50")) # 加仓最大亏损≤浮盈×此比例(%)
+ROLL_LOCK_PCT = float(os.getenv("ROLL_LOCK_PCT", "0.5"))           # 滚仓后止损锁到 均价×(1±此值%)
+ROLL_LADDER = _parse_bool_env("ROLL_LADDER", "true")               # 阶梯锁利
+ROLL_LADDER_HIGH_PCT = float(os.getenv("ROLL_LADDER_HIGH_PCT", "4.0"))  # 阶梯：浮盈≥此值用高档锁利
+ROLL_LOCK_HIGH_PCT = float(os.getenv("ROLL_LOCK_HIGH_PCT", "2.0"))      # 阶梯：高档锁利幅度(%)
+ROLL_MIN_GAP_PCT = float(os.getenv("ROLL_MIN_GAP_PCT", "0.8"))     # 止损距加仓价最小间距(%)
+
 # 多币种分散与反向冷却
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
 REVERSE_COOLDOWN_SECONDS = int(os.getenv("REVERSE_COOLDOWN_SECONDS", "1800"))  # 同币种反向开仓冷却
@@ -444,6 +454,106 @@ class PaperTrader:
         pos._is_add = True  # 临时标记，供调用方区分加仓消息（不持久化）
         return pos
 
+    def _try_roll_position(self, existing_raw: dict, price: float,
+                           regime: Optional[str] = None) -> Optional[Position]:
+        """趋势滚仓：整体浮盈达标且处于回踩时锁利式加仓。
+
+        规则（做多为例，做空对称）：
+        - 触发：整体浮盈 ≥ ROLL_TRIGGER_PROFIT_PCT 且当前从峰值回踩（fp < peak）。
+        - 结构保护止损：price×(1-ROLL_MIN_GAP%)（≈回踩低点下方缓冲），必须已锁住锁利目标。
+        - 阶梯锁利：浮盈≥ROLL_LADDER_HIGH_PCT 用高档锁利，否则用 ROLL_LOCK_PCT。
+        - 利润风险预算：新增部分最大亏损 ≤ 浮盈×ROLL_RISK_FROM_PROFIT_PCT（只亏利润不亏本）。
+        - 止损只收紧不放宽；止损已在均价之上=保本/锁利，故整仓真实风险≤0（满足总风险封顶）。
+        成功返回加仓后的 Position（带 _is_add 临时标记），否则 None。
+        """
+        if not (ENABLE_ROLL and ENABLE_PYRAMID):
+            return None
+        pos = Position(**existing_raw)
+        if pos.remaining_qty <= 0 or pos.add_count >= ADD_MAX_TIMES:
+            return None
+        fp = self._float_pct(pos, price)
+        if fp < ROLL_TRIGGER_PROFIT_PCT or fp >= pos.peak_float_pct:
+            return None
+        if self._stop_hit(pos, price):
+            return None
+        now_ts = int(time.time())
+        if pos.last_add_ts > 0 and (now_ts - pos.last_add_ts) < ADD_MIN_INTERVAL_SECONDS:
+            return None
+
+        lock_need = ROLL_LOCK_HIGH_PCT if (ROLL_LADDER and fp >= ROLL_LADDER_HIGH_PCT) else ROLL_LOCK_PCT
+        if pos.direction == "LONG":
+            stop_candidate = price * (1 - ROLL_MIN_GAP_PCT / 100.0)
+        else:
+            stop_candidate = price * (1 + ROLL_MIN_GAP_PCT / 100.0)
+
+        base = pos.base_notional or pos.notional
+        add_notional = base * (ADD_RATIO ** (pos.add_count + 1))
+        if add_notional <= 0:
+            return None
+        add_qty = add_notional / price
+
+        # 先按初始加仓量估算加仓后均价，做锁利校验（回踩过深则放弃）
+        new_remaining = pos.remaining_qty + add_qty
+        new_avg = (pos.entry_price * pos.remaining_qty + price * add_qty) / new_remaining
+        if pos.direction == "LONG":
+            if stop_candidate < new_avg * (1 + lock_need / 100.0):
+                return None
+        else:
+            if stop_candidate > new_avg * (1 - lock_need / 100.0):
+                return None
+
+        # 利润风险预算裁剪加仓量
+        unreal_profit = self._pnl_usdt(pos, pos.remaining_qty, price)
+        if unreal_profit <= 0:
+            return None
+        risk_budget = unreal_profit * ROLL_RISK_FROM_PROFIT_PCT / 100.0
+        risk_per_unit = (price - stop_candidate) if pos.direction == "LONG" else (stop_candidate - price)
+        if risk_per_unit <= 0:
+            risk_per_unit = price * ROLL_MIN_GAP_PCT / 100.0
+        add_qty_max = risk_budget / risk_per_unit if risk_per_unit > 0 else add_qty
+        if add_qty > add_qty_max:
+            add_qty = add_qty_max
+            add_notional = add_qty * price
+        if add_notional <= 0 or add_qty <= 0:
+            return None
+
+        balance = self.state["balance"]
+        others = self._total_open_notional(exclude_symbol=pos.symbol)
+        if others + pos.notional + add_notional > MAX_TOTAL_NOTIONAL_MULT * max(balance, 1e-9):
+            return None
+
+        # 执行加仓（含义上等价于把“结构保护止损”作为新的止损）
+        new_remaining = pos.remaining_qty + add_qty
+        new_avg = (pos.entry_price * pos.remaining_qty + price * add_qty) / new_remaining
+        pos.entry_price = new_avg
+        pos.remaining_qty = new_remaining
+        pos.quantity += add_qty
+        pos.notional += add_notional
+        pos.add_count += 1
+        pos.last_add_ts = now_ts
+        pos.last_add_price = price
+
+        if pos.direction == "LONG":
+            pos.stop_loss = max(pos.stop_loss, stop_candidate)
+            # 止损不得低于保本（锁利已在锁利校验中保证，双保险）
+            pos.stop_loss = max(pos.stop_loss, pos.entry_price)
+        else:
+            pos.stop_loss = min(pos.stop_loss, stop_candidate)
+            pos.stop_loss = min(pos.stop_loss, pos.entry_price)
+
+        strength = self._signal_strength(regime, pos.direction)
+        tp1_pct, tp2_pct = self._tp_levels(strength)
+        if pos.direction == "LONG":
+            pos.tp1_price = pos.entry_price * (1 + tp1_pct / 100.0)
+            pos.take_profit = pos.entry_price * (1 + tp2_pct / 100.0)
+        else:
+            pos.tp1_price = pos.entry_price * (1 - tp1_pct / 100.0)
+            pos.take_profit = pos.entry_price * (1 - tp2_pct / 100.0)
+
+        self._replace_position_by_symbol(pos)
+        pos._is_add = True
+        return pos
+
     # ------------------------------------------------------------------ #
     # 平仓逻辑
     # ------------------------------------------------------------------ #
@@ -485,8 +595,33 @@ class PaperTrader:
             # 1) 移动止损：更新 stop_loss / trailing_price
             self._apply_trailing(pos, price)
 
+            # 1.4) 趋势滚仓（锁利式）：整体盈利达标且处于回踩，优先尝试
+            rolled = False
+            if (ENABLE_ROLL and ENABLE_PYRAMID
+                    and pos.add_count < ADD_MAX_TIMES
+                    and pos.peak_float_pct >= ROLL_TRIGGER_PROFIT_PCT
+                    and fp >= ROLL_TRIGGER_PROFIT_PCT
+                    and fp < pos.peak_float_pct
+                    and not self._stop_hit(pos, price)):
+                roll_pos = self._try_roll_position(asdict(pos), price, None)
+                if roll_pos is not None:
+                    added.append({
+                        "symbol": roll_pos.symbol,
+                        "direction": roll_pos.direction,
+                        "price": round(price, 8),
+                        "avg_price": round(roll_pos.entry_price, 8),
+                        "add_index": roll_pos.add_count,
+                        "notional": round(roll_pos.notional, 4),
+                        "stop_loss": round(roll_pos.stop_loss, 8),
+                        "group_name": roll_pos.group_name,
+                        "reason": "roll",
+                    })
+                    pos = roll_pos
+                    rolled = True
+
             # 1.5) 回调加仓（模块C）：曾盈利≥ADD_PNL_PCT，当前回撤到盈利带，且未破止损
-            if (ENABLE_PULLBACK_ADD and ENABLE_PYRAMID
+            if (not rolled
+                    and ENABLE_PULLBACK_ADD and ENABLE_PYRAMID
                     and pos.add_count < ADD_MAX_TIMES
                     and pos.peak_float_pct >= ADD_PNL_PCT
                     and 0 < fp <= PULLBACK_ADD_MAX_FLOAT
