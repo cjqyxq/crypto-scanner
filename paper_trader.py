@@ -20,8 +20,10 @@ import httpx
 BINANCE_FAPI = "https://fapi.binance.com"
 
 INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", "500"))
-POSITION_SIZE_PCT = float(os.getenv("POSITION_SIZE_PCT", "0.10"))  # 每笔使用余额的 10%
+POSITION_SIZE_PCT = float(os.getenv("POSITION_SIZE_PCT", "0.10"))  # 每笔使用余额的 10%（保留兼容）
 FALLBACK_LEVERAGE = int(os.getenv("FALLBACK_LEVERAGE", "5"))      # 查询失败时的备用杠杆
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "1.5"))          # 每笔风险占账户比例(%)
+MAX_SINGLE_NOTIONAL_MULT = float(os.getenv("MAX_SINGLE_NOTIONAL_MULT", "3.0"))  # 单笔名义≤余额×倍数
 STATE_FILE = os.getenv("PAPER_STATE_FILE", "paper_state.json")
 
 # ---- 止盈 / 止损参数（百分比，可通过环境变量覆盖） ----
@@ -256,19 +258,23 @@ class PaperTrader:
                 return None
 
         balance = self.state["balance"]
-        margin = balance * POSITION_SIZE_PCT
-        if margin <= 0:
-            margin = balance
-        if margin > balance:
-            margin = balance
-
-        leverage = self.fetch_max_leverage(client, symbol) if client else FALLBACK_LEVERAGE
-        notional = margin * leverage
-        quantity = notional / price
 
         strength = self._signal_strength(regime, trade_dir)
         tp1_pct, tp2_pct = self._tp_levels(strength)
         sl_use = sl_pct if (sl_pct is not None and sl_pct > 0) else DEFAULT_SL_PCT
+
+        leverage = self.fetch_max_leverage(client, symbol) if client else FALLBACK_LEVERAGE
+
+        # 风险预算仓位：每笔风险 = 余额 × RISK_PER_TRADE_PCT；名义 = 风险 / 止损距离
+        risk_amount = balance * RISK_PER_TRADE_PCT / 100.0
+        sl_frac = max(sl_use, 0.1) / 100.0
+        notional = (risk_amount / sl_frac) if sl_frac > 0 else balance
+        # 单笔名义上限 & 保证金不超过余额
+        notional = min(notional, balance * MAX_SINGLE_NOTIONAL_MULT)
+        notional = min(notional, balance * leverage)
+        if notional <= 0:
+            return None
+        quantity = notional / price
 
         if trade_dir == "LONG":
             stop_loss = price * (1 - sl_use / 100.0)

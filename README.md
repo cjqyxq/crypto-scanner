@@ -13,6 +13,9 @@ Binance USDT 永续合约双向急涨 / 急跌扫描器（带 500 USDT 模拟交
 - **全市场覆盖**：默认扫描 Binance 全部可交易 USDT 永续（500+ 个），自动纳入新上线币种，不再受固定白名单限制
 - **多币种分散 + 信号过滤**：最多同时持有 `MAX_OPEN_POSITIONS` 个持仓；仅对强信号（OI 同向 + 放量）、不过热、顺趋势的机会开仓，弱信号只提醒不开仓
 - **动态最大杠杆**：开仓时通过 Binance `leverageBracket` 接口查询该币种最大可用杠杆（查询失败回退到备用杠杆）
+- **ATR 长窗口止损 + 风险预算**：止损按较长周期 ATR 放宽（高波动币给更大空间），并按风险预算自适应缩放仓位，单笔风险固定（默认 1.5% 账户）。
+- **摆动结构(HH/HL/LH/LL)**：识别更高的高点/更高的低点或更低的高点/更低的低点，逆结构拦截（做多拒下跌结构、做空拒上涨结构）。
+- **5m 多均线启动确认**：要求 EMA9>EMA21>EMA50（多头）或反向（空头），价站上/站下相应均线，与放量一起作为启动信号。
 
 ## 项目结构
 
@@ -80,8 +83,14 @@ cp .env.example .env     # Linux/macOS
 | `OVERHEAT_PCT` | 短期波动超过此值不再追（过热过滤） | `12.0` |
 | `TREND_FILTER` | 顺势过滤（结合 1h 趋势） | `true` |
 | `TREND_EMA_PERIOD` | 趋势判断的 EMA 周期 | `20` |
-| `ATR_SL_MULT` | ATR 动态止损倍数 | `1.5` |
-| `SL_MIN_PCT` / `SL_MAX_PCT` | 止损百分比上下限 | `1.5` / `5.0` |
+| `ATR_SL_MULT` | ATR 动态止损倍数（放宽给高波动空间） | `2.0` |
+| `SL_MIN_PCT` / `SL_MAX_PCT` | 止损百分比上下限 | `1.5` / `9.0` |
+| `ATR_LONG_WINDOW` | 长窗口 ATR 根数(5m，48≈4h) | `48` |
+| `RISK_PER_TRADE_PCT` | 每笔风险占账户比例(%)，仓位随止损自适应 | `1.5` |
+| `MAX_SINGLE_NOTIONAL_MULT` | 单笔名义≤余额×倍数 | `3.0` |
+| `ENABLE_STRUCTURE_FILTER` | 逆摆动结构(HH/HL、LH/LL)拦截 | `true` |
+| `STRUCT_SWING_N` | 摆动点识别回看根数 | `3` |
+| `ENABLE_MA_CONFIRM` | 5m 多均线排列启动确认 | `true` |
 | `MAX_OPEN_POSITIONS` | 同时最多持仓数（多币种分散） | `3` |
 | `REVERSE_COOLDOWN_SECONDS` | 同币种反向开仓冷却秒数 | `1800` |
 | `SCAN_ALL` | 全市场扫描所有可交易 USDT 永续（覆盖新币） | `true` |
@@ -178,6 +187,26 @@ $env:SCAN_MODE="dump"; python scanner.py
 
 - `.env` 包含 Telegram Bot Token 等敏感信息，已列入 `.gitignore`，**绝不要提交到 GitHub 或公开分享**
 - 若 Token 不慎泄露，请在 @BotFather 处 `/revoke` 撤销并重新生成
+
+## 策略逻辑说明（三层过滤 + 风控）
+
+本项目采用"启动识别 → 结构确认 → 风控执行"的三层架构：
+
+### 1. 启动识别（5m 开仓）
+- 放量 + 实体放大（`STRONG_VOL_RATIO`、`BODY_RATIO_MIN`）
+- **多均线确认**：做多要求 `EMA9 > EMA21 > EMA50` 且价格站上；做空相反（`ENABLE_MA_CONFIRM`）
+- 大周期趋势同向（`TREND_FILTER`，1h EMA20/EMA50）
+
+### 2. 结构确认（摆动结构 HH/HL / LH/LL）
+- 识别最近的摆动高点与低点，判断 `HH+HL`（上涨结构）或 `LH+LL`（下跌结构）
+- **逆结构拦截**：做多时若出现 `LH+LL`，做空时若出现 `HH+HL`，跳过开仓（过滤死猫跳与中继反抽）
+
+### 3. 风险控制（止损放宽 + 风险预算）
+- **止损放宽**：`ATR_SL_MULT` 取 2.0，`SL_MAX_PCT` 放宽到 9.0%，并使用长窗口 ATR（48 根 5m≈4h），给高波动币足够回撤空间
+- **风险预算**：每笔固定承担 `RISK_PER_TRADE_PCT`（默认 1.5%）的账户风险；仓位 = 风险金额 ÷ 止损距离，因此止损越宽仓位越小，**单笔风险恒定**
+- **单笔敞口上限**：`MAX_SINGLE_NOTIONAL_MULT`（默认 3 倍余额）
+
+加仓与回调加仓：浮盈 ≥ `ADD_PNL_PCT` 才允许同向加仓（正金字塔，递减），加仓后止损上移、回撤加仓不追高。
 
 ## 免责声明
 

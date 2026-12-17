@@ -51,9 +51,19 @@ STRONG_VOL_RATIO = float(os.getenv("STRONG_VOL_RATIO", "1.5"))  # 强信号放�
 OVERHEAT_PCT = float(os.getenv("OVERHEAT_PCT", "12.0"))    # 短期波动超过此值不再追
 TREND_FILTER = _env_bool("TREND_FILTER", "true")           # 顺势过滤（结合 1h 趋势）
 TREND_EMA_PERIOD = int(os.getenv("TREND_EMA_PERIOD", "20"))
-ATR_SL_MULT = float(os.getenv("ATR_SL_MULT", "1.5"))       # 止损 = ATR × 倍数
+ATR_SL_MULT = float(os.getenv("ATR_SL_MULT", "2.0"))       # 止损 = ATR × 倍数（放宽给高波动空间）
 SL_MIN_PCT = float(os.getenv("SL_MIN_PCT", "1.5"))         # 止损百分比下限
-SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "5.0"))         # 止损百分比上限
+SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "9.0"))         # 止损百分比上限（放宽）
+
+# ---- 止损长窗口 + 风险预算仓控 ----
+ATR_LONG_WINDOW = int(os.getenv("ATR_LONG_WINDOW", "48"))          # 长窗口 ATR 根数(5m，48≈4h)
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "1.5"))  # 每笔风险占账户比例(%)
+MAX_SINGLE_NOTIONAL_MULT = float(os.getenv("MAX_SINGLE_NOTIONAL_MULT", "3.0"))  # 单笔名义≤余额×倍数
+
+# ---- 摆动结构(HH/HL) & 多均线启动确认 ----
+ENABLE_STRUCTURE_FILTER = _env_bool("ENABLE_STRUCTURE_FILTER", "true")  # 逆结构拦截
+STRUCT_SWING_N = int(os.getenv("STRUCT_SWING_N", "3"))                  # swing 识别回看根数
+ENABLE_MA_CONFIRM = _env_bool("ENABLE_MA_CONFIRM", "true")              # 5m 多均线启动确认
 
 # ---- 监控范围 ----
 SCAN_ALL = _env_bool("SCAN_ALL", "true")                   # 全市场扫描（所有可交易 USDT 永续）
@@ -231,6 +241,31 @@ def _ema(values: list[float], period: int) -> float:
     return ema
 
 
+def detect_structure(klines: list, n: int = 3) -> dict:
+    """基于 K 线摆动点识别 HH/HL（上涨结构）与 LH/LL（下跌结构）。
+
+    n 为摆动点两侧回看根数（越大越平滑）。返回 up_structure/down_structure 及明细。
+    """
+    highs = [float(k[2]) for k in klines]
+    lows = [float(k[3]) for k in klines]
+    sh: list[float] = []
+    sl: list[float] = []
+    for i in range(n, len(highs) - n):
+        if highs[i] >= max(highs[i - n:i + n + 1]):
+            sh.append(highs[i])
+        if lows[i] <= min(lows[i - n:i + n + 1]):
+            sl.append(lows[i])
+    hh = len(sh) >= 2 and sh[-1] > sh[-2]
+    lh = len(sh) >= 2 and sh[-1] < sh[-2]
+    hl = len(sl) >= 2 and sl[-1] > sl[-2]
+    ll = len(sl) >= 2 and sl[-1] < sl[-2]
+    return {
+        "hh": hh, "hl": hl, "lh": lh, "ll": ll,
+        "up_structure": hh and hl,
+        "down_structure": lh and ll,
+    }
+
+
 def fetch_market_context(client: httpx.Client, symbol: str) -> dict:
     """获取大周期(1h)市场结构：EMA20/EMA50 多空排列 + 近期回撤/涨幅。
 
@@ -339,7 +374,7 @@ def inspect_symbol(
         # 1. 拉取最近20根5m K线（用于区间涨跌幅 + 成交量比 + ATR 动态止损）
         k_resp = client.get(
             f"{BINANCE_FAPI}/fapi/v1/klines",
-            params={"symbol": symbol, "interval": "5m", "limit": 20},
+            params={"symbol": symbol, "interval": "5m", "limit": 100},
         )
         k_resp.raise_for_status()
         klines = k_resp.json()
@@ -375,10 +410,21 @@ def inspect_symbol(
             l = float(klines[i][3])
             pc = float(klines[i - 1][4])
             trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-        recent_trs = trs[-14:] if len(trs) >= 14 else trs
+        recent_trs = trs[-ATR_LONG_WINDOW:] if len(trs) >= ATR_LONG_WINDOW else trs
         atr = sum(recent_trs) / len(recent_trs) if recent_trs else 0.0
         atr_pct = (atr / last_close * 100.0) if last_close > 0 else 0.0
         sl_pct = min(max(atr_pct * ATR_SL_MULT, SL_MIN_PCT), SL_MAX_PCT)
+
+        # 5m 多均线排列（启动确认：EMA9>EMA21>EMA50 且价在上方=多头启动；反之空头启动）
+        closes = [float(k[4]) for k in klines]
+        ema9 = _ema(closes, 9)
+        ema21 = _ema(closes, 21)
+        ema50 = _ema(closes, 50)
+        ma_bull = ema9 > ema21 > ema50 and last_close > ema9
+        ma_bear = ema9 < ema21 < ema50 and last_close < ema9
+
+        # 摆动结构 HH/HL / LH/LL
+        structure = detect_structure(klines, STRUCT_SWING_N)
 
         # 触发 K 线实体占比（|close-open| / (high-low)），用于过滤长上影/下影的诱多诱空针
         last_k = klines[-1]
@@ -423,6 +469,10 @@ def inspect_symbol(
                 "funding_pct": funding_pct,
                 "sl_pct": sl_pct,
                 "body_ratio": body_ratio,
+                "ma_bull": ma_bull,
+                "ma_bear": ma_bear,
+                "up_structure": structure["up_structure"],
+                "down_structure": structure["down_structure"],
                 "oi_threshold": cfg.oi_change_threshold_pct,
                 "regime": classify_signal(
                     "PUMP", oi_delta_pct, cfg.oi_change_threshold_pct,
@@ -643,6 +693,22 @@ def main() -> None:
                     continue
                 if (not is_pump) and ctx["runup_pct"] >= RUNUP_PCT:
                     print(f"[跳过开仓] {hit['symbol']} 近期自低点已涨 {ctx['runup_pct']:.1f}% (≥{RUNUP_PCT}%)，急跌疑似中继回吐，屏蔽做空")
+                    continue
+
+            # 结构与均线启动过滤（逆结构拦截 / 多均线启动确认）
+            if ENABLE_STRUCTURE_FILTER:
+                if hit["direction"] == "PUMP" and hit.get("down_structure"):
+                    print(f"[跳过开仓] {hit['symbol']} 形成下跌结构(LH/LL)，拦截做多")
+                    continue
+                if hit["direction"] == "DUMP" and hit.get("up_structure"):
+                    print(f"[跳过开仓] {hit['symbol']} 形成上涨结构(HH/HL)，拦截做空")
+                    continue
+            if ENABLE_MA_CONFIRM:
+                if hit["direction"] == "PUMP" and not hit.get("ma_bull"):
+                    print(f"[跳过开仓] {hit['symbol']} 未形成5m多头均线排列(EMA9>EMA21>EMA50且价站上)，拦截做多")
+                    continue
+                if hit["direction"] == "DUMP" and not hit.get("ma_bear"):
+                    print(f"[跳过开仓] {hit['symbol']} 未形成5m空头均线排列(EMA9<EMA21<EMA50且价站下)，拦截做空")
                     continue
 
             # 4) 记录模拟开仓（多币种分散 + 反向冷却）
