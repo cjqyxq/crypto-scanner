@@ -154,6 +154,28 @@ class PaperTrader:
         except Exception:
             return 0.0
 
+    def was_recently_stopped(self, symbol: str, direction: str, window_seconds: int) -> bool:
+        """判断该币种同方向是否在 window_seconds 内因止损被平仓（用于趋势未破再入）。"""
+        if window_seconds <= 0:
+            return False
+        target = "LONG" if direction == "PUMP" else "SHORT"
+        for h in reversed(self.state.get("history", [])):
+            if h.get("symbol") != symbol or h.get("direction") != target:
+                continue
+            # 只看该币种同向最近一次平仓记录
+            if h.get("close_reason") != "stop_loss":
+                return False
+            exit_time = h.get("exit_time")
+            if not exit_time:
+                return False
+            try:
+                exit_dt = datetime.strptime(exit_time, "%Y-%m-%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+            except Exception:
+                return False
+            elapsed = (datetime.now(timezone.utc) - exit_dt).total_seconds()
+            return 0 <= elapsed <= window_seconds
+        return False
+
     def fetch_max_leverage(self, client: httpx.Client, symbol: str) -> int:
         """从 Binance leverageBracket 接口获取该币种最大可用杠杆，失败则回退到 FALLBACK_LEVERAGE。"""
         if symbol in self.leverage_cache:

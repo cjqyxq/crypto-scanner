@@ -83,8 +83,8 @@ cp .env.example .env     # Linux/macOS
 | `OVERHEAT_PCT` | 短期波动超过此值不再追（过热过滤） | `12.0` |
 | `TREND_FILTER` | 顺势过滤（结合 1h 趋势） | `true` |
 | `TREND_EMA_PERIOD` | 趋势判断的 EMA 周期 | `20` |
-| `ATR_SL_MULT` | ATR 动态止损倍数（放宽给高波动空间） | `2.0` |
-| `SL_MIN_PCT` / `SL_MAX_PCT` | 止损百分比上下限 | `1.5` / `9.0` |
+| `ATR_SL_MULT` | ATR 动态止损倍数（宽档给高波动空间） | `3.0` |
+| `SL_MIN_PCT` / `SL_MAX_PCT` | 止损百分比上下限 | `1.5` / `15.0` |
 | `ATR_LONG_WINDOW` | 长窗口 ATR 根数(5m，48≈4h) | `48` |
 | `RISK_PER_TRADE_PCT` | 每笔风险占账户比例(%)，仓位随止损自适应 | `1.5` |
 | `MAX_SINGLE_NOTIONAL_MULT` | 单笔名义≤余额×倍数 | `3.0` |
@@ -101,6 +101,12 @@ cp .env.example .env     # Linux/macOS
 | `IMPULSE_VOL_RATIO` | 暴力启动放量倍数 | `3.0` |
 | `IMPULSE_BODY_RATIO` | 暴力启动实体占比下限 | `0.6` |
 | `ENABLE_IMPULSE_OVERRIDE` | 暴力启动豁免逆大周期/回撤/结构拦截 | `true` |
+| `ENABLE_LAUNCH_OI_OVERRIDE` | 启动放量豁免 OI 门槛（爆发首波 OI 常滞后） | `true` |
+| `ENABLE_STRUCT_STOP` | 结构止损（摆动低/高点 + 0.3×ATR 缓冲） | `true` |
+| `STRUCT_STOP_BUFFER_ATR` / `STRUCT_STOP_LOOKBACK` / `STRUCT_STOP_MAX_MULT` | 结构止损缓冲(×ATR) / 回看根数 / 最大宽度(×ATR) | `0.3` / `24` / `4.0` |
+| `ENABLE_TREND_VOL_RELAX` / `TREND_VOL_RATIO` | 趋势中继放宽量比（已均线排列可缩量至 0.8x） | `true` / `0.8` |
+| `ENABLE_REENTRY` / `REENTRY_WINDOW_SECONDS` | 止损后趋势未破可再入（同向，窗口 2h） | `true` / `7200` |
+| `ENABLE_PULLBACK_EMA_ENTRY` / `PULLBACK_EMA_TOL_PCT` | 回踩 EMA21 附近再入容差(%) | `true` / `1.5` |
 | `MAX_OPEN_POSITIONS` | 同时最多持仓数（多币种分散） | `3` |
 | `REVERSE_COOLDOWN_SECONDS` | 同币种反向开仓冷却秒数 | `1800` |
 | `SCAN_ALL` | 全市场扫描所有可交易 USDT 永续（覆盖新币） | `true` |
@@ -206,14 +212,18 @@ $env:SCAN_MODE="dump"; python scanner.py
 - 放量 + 实体放大（`STRONG_VOL_RATIO`、`BODY_RATIO_MIN`）
 - **多均线启动（三通道 + 多空对称）**：做多满足任一即可——①已多头排列 `EMA9>EMA21>EMA50` 且价站上；②**压缩突破**：均线粘合(≤`MA_SQUEEZE_PCT`) + 放量突破(量比≥`BREAKOUT_VOL_RATIO`) + MA9上穿MA20 + MACD柱翻多放大（`ENABLE_LAUNCH_DUAL`、`ENABLE_MACD_CONFIRM`），专抓"长期横盘均线粘合后突然放量拉升"的启动第一波；③**暴力突破**：放量≥`IMPULSE_VOL_RATIO` + 实体≥`IMPULSE_BODY_RATIO` + 一次性站上 EMA9/EMA21/EMA50 + 均线金叉 + MACD翻多，专抓"无横盘直接暴力拉升"（`ENABLE_IMPULSE`）。做空完全对称（`ma_bear` / `launch_breakout_short` / `impulse_short`）。
 - **暴力启动豁免**：`ENABLE_IMPULSE_OVERRIDE=true` 时，触发暴力突破/跌破的强势启动可豁免逆大周期、中继回撤、逆结构三层拦截（否则这类信号在启动初期会被"1h 尚未转势/回撤过大/仍是旧结构"误杀）。
+- **启动放量豁免 OI 门槛**（A）：`ENABLE_LAUNCH_OI_OVERRIDE` 下，暴力/压缩启动成立时不再要求 OI≥`OI_MIN_INCREASE_PCT`（爆发首波 OI 常滞后，否则只能等 OI 确认后追高）。
+- **趋势中继放宽量比**（D）：已均线排列 + OI 同向增仓时，量比门槛降至 `TREND_VOL_RATIO`（默认 0.8），允许缩量回踩后再涨的趋势中继。
+- **止损后再入 + 回踩 EMA 入场**（C+E）：同向持仓因止损出局后 `REENTRY_WINDOW_SECONDS`（默认 2h）内，若仍均线排列且价格回踩至 EMA21 附近（±`PULLBACK_EMA_TOL_PCT`%），允许重新入场（豁免逆大周期/回撤/结构过滤）。
 - 大周期趋势同向（`TREND_FILTER`，1h EMA20/EMA50）
 
 ### 2. 结构确认（摆动结构 HH/HL / LH/LL）
 - 识别最近的摆动高点与低点，判断 `HH+HL`（上涨结构）或 `LH+LL`（下跌结构）
 - **逆结构拦截**：做多时若出现 `LH+LL`，做空时若出现 `HH+HL`，跳过开仓（过滤死猫跳与中继反抽）
 
-### 3. 风险控制（止损放宽 + 风险预算）
-- **止损放宽**：`ATR_SL_MULT` 取 2.0，`SL_MAX_PCT` 放宽到 9.0%，并使用长窗口 ATR（48 根 5m≈4h），给高波动币足够回撤空间
+### 3. 风险控制（宽止损 + 结构止损 + 风险预算）
+- **止损放宽**：`ATR_SL_MULT` 取 3.0，`SL_MAX_PCT` 放宽到 15.0%，并使用长窗口 ATR（48 根 5m≈4h），给高波动币足够回撤空间
+- **结构止损**：在 ATR 止损基础上，把止损放到最近摆动低点下方（做多，-0.3×ATR）/ 摆动高点上方（做空，+0.3×ATR），取更宽者并用 `STRUCT_STOP_MAX_MULT`（默认 4×ATR）收敛上限
 - **风险预算**：每笔固定承担 `RISK_PER_TRADE_PCT`（默认 1.5%）的账户风险；仓位 = 风险金额 ÷ 止损距离，因此止损越宽仓位越小，**单笔风险恒定**
 - **单笔敞口上限**：`MAX_SINGLE_NOTIONAL_MULT`（默认 3 倍余额）
 

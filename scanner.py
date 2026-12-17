@@ -51,9 +51,9 @@ STRONG_VOL_RATIO = float(os.getenv("STRONG_VOL_RATIO", "1.5"))  # 强信号放�
 OVERHEAT_PCT = float(os.getenv("OVERHEAT_PCT", "12.0"))    # 短期波动超过此值不再追
 TREND_FILTER = _env_bool("TREND_FILTER", "true")           # 顺势过滤（结合 1h 趋势）
 TREND_EMA_PERIOD = int(os.getenv("TREND_EMA_PERIOD", "20"))
-ATR_SL_MULT = float(os.getenv("ATR_SL_MULT", "2.0"))       # 止损 = ATR × 倍数（放宽给高波动空间）
+ATR_SL_MULT = float(os.getenv("ATR_SL_MULT", "3.0"))       # 止损 = ATR × 倍数（放宽给高波动空间）
 SL_MIN_PCT = float(os.getenv("SL_MIN_PCT", "1.5"))         # 止损百分比下限
-SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "9.0"))         # 止损百分比上限（放宽）
+SL_MAX_PCT = float(os.getenv("SL_MAX_PCT", "15.0"))        # 止损百分比上限（放宽）
 
 # ---- 止损长窗口 + 风险预算仓控 ----
 ATR_LONG_WINDOW = int(os.getenv("ATR_LONG_WINDOW", "48"))          # 长窗口 ATR 根数(5m，48≈4h)
@@ -78,6 +78,19 @@ ENABLE_IMPULSE = _env_bool("ENABLE_IMPULSE", "true")            # 启用暴力�
 IMPULSE_VOL_RATIO = float(os.getenv("IMPULSE_VOL_RATIO", "3.0"))   # 暴力启动放量倍数
 IMPULSE_BODY_RATIO = float(os.getenv("IMPULSE_BODY_RATIO", "0.6")) # 暴力启动实体占比下限
 ENABLE_IMPULSE_OVERRIDE = _env_bool("ENABLE_IMPULSE_OVERRIDE", "true")  # 暴力启动豁免逆势/回撤/结构拦截
+
+# ---- 趋势捕捉增强（A 启动OI豁免 / B 结构止损 / C+E 止损后再入 / D 趋势中继放宽量比）----
+ENABLE_LAUNCH_OI_OVERRIDE = _env_bool("ENABLE_LAUNCH_OI_OVERRIDE", "true")  # A: 启动放量豁免 OI 门槛
+ENABLE_STRUCT_STOP = _env_bool("ENABLE_STRUCT_STOP", "true")               # B: 结构止损（摆动低/高点外缓冲）
+STRUCT_STOP_BUFFER_ATR = float(os.getenv("STRUCT_STOP_BUFFER_ATR", "0.3"))  # B: 结构止损缓冲(×ATR)
+STRUCT_STOP_LOOKBACK = int(os.getenv("STRUCT_STOP_LOOKBACK", "24"))         # B: 结构止损回看根数(5m)
+STRUCT_STOP_MAX_MULT = float(os.getenv("STRUCT_STOP_MAX_MULT", "4.0"))      # B: 结构止损最大宽度(×ATR)
+ENABLE_TREND_VOL_RELAX = _env_bool("ENABLE_TREND_VOL_RELAX", "true")       # D: 趋势中继放宽量比
+TREND_VOL_RATIO = float(os.getenv("TREND_VOL_RATIO", "0.8"))               # D: 趋势中继量比下限
+ENABLE_REENTRY = _env_bool("ENABLE_REENTRY", "true")                       # C: 止损后趋势未破再入场
+REENTRY_WINDOW_SECONDS = int(os.getenv("REENTRY_WINDOW_SECONDS", "7200"))  # C: 止损后再入有效窗口(2h)
+ENABLE_PULLBACK_EMA_ENTRY = _env_bool("ENABLE_PULLBACK_EMA_ENTRY", "true") # E: 回踩 EMA21 附近再入
+PULLBACK_EMA_TOL_PCT = float(os.getenv("PULLBACK_EMA_TOL_PCT", "1.5"))     # E: 价格距 EMA21 容差(%)
 
 # ---- 监控范围 ----
 SCAN_ALL = _env_bool("SCAN_ALL", "true")                   # 全市场扫描（所有可交易 USDT 永续）
@@ -450,7 +463,24 @@ def inspect_symbol(
         recent_trs = trs[-ATR_LONG_WINDOW:] if len(trs) >= ATR_LONG_WINDOW else trs
         atr = sum(recent_trs) / len(recent_trs) if recent_trs else 0.0
         atr_pct = (atr / last_close * 100.0) if last_close > 0 else 0.0
-        sl_pct = min(max(atr_pct * ATR_SL_MULT, SL_MIN_PCT), SL_MAX_PCT)
+        atr_sl_pct = min(max(atr_pct * ATR_SL_MULT, SL_MIN_PCT), SL_MAX_PCT)
+
+        # 结构止损：做多放在摆动低点下方、做空放在摆动高点上方（0.3×ATR 缓冲），取较宽者并夹在上下限
+        sl_pct_long = atr_sl_pct
+        sl_pct_short = atr_sl_pct
+        if ENABLE_STRUCT_STOP and klines and last_close > 0:
+            _lb = klines[-STRUCT_STOP_LOOKBACK:] if len(klines) >= STRUCT_STOP_LOOKBACK else klines
+            _swing_low = min(float(k[3]) for k in _lb)
+            _swing_high = max(float(k[2]) for k in _lb)
+            _buf = STRUCT_STOP_BUFFER_ATR * atr
+            _struct_long = (last_close - (_swing_low - _buf)) / last_close * 100.0
+            _struct_short = ((_swing_high + _buf) - last_close) / last_close * 100.0
+            # 结构止损过宽时按 ATR 倍数上限收敛，避免止损失真
+            _cap = max(atr_pct * STRUCT_STOP_MAX_MULT, SL_MIN_PCT)
+            _struct_long = min(_struct_long, _cap)
+            _struct_short = min(_struct_short, _cap)
+            sl_pct_long = min(max(max(atr_sl_pct, _struct_long), SL_MIN_PCT), SL_MAX_PCT)
+            sl_pct_short = min(max(max(atr_sl_pct, _struct_short), SL_MIN_PCT), SL_MAX_PCT)
 
         # 5m 多均线排列（启动确认：EMA9>EMA21>EMA50 且价在上方=多头启动；反之空头启动）
         closes = [float(k[4]) for k in klines]
@@ -580,7 +610,8 @@ def inspect_symbol(
                 "oi_delta_pct": oi_delta_pct,
                 "vol_ratio": vol_ratio,
                 "funding_pct": funding_pct,
-                "sl_pct": sl_pct,
+                "sl_pct": sl_pct_long,
+                "ema21": ema21,
                 "body_ratio": body_ratio,
                 "ma_bull": ma_bull,
                 "ma_bear": ma_bear,
@@ -617,6 +648,21 @@ def inspect_symbol(
                 "oi_delta_pct": oi_delta_pct,
                 "vol_ratio": vol_ratio,
                 "funding_pct": funding_pct,
+                "sl_pct": sl_pct_short,
+                "ema21": ema21,
+                "body_ratio": body_ratio,
+                "ma_bull": ma_bull,
+                "ma_bear": ma_bear,
+                "launch_breakout": launch_info["launch_breakout"],
+                "launch_breakout_short": launch_info["launch_breakout_short"],
+                "impulse_long": launch_info["impulse_long"],
+                "impulse_short": launch_info["impulse_short"],
+                "ma_squeeze_pct": launch_info["ma_squeeze_pct"],
+                "macd_bull": launch_info["macd_bull"],
+                "macd_bear": launch_info["macd_bear"],
+                "up_structure": structure["up_structure"],
+                "down_structure": structure["down_structure"],
+                "oi_threshold": cfg.oi_change_threshold_pct,
                 "regime": classify_signal(
                     "DUMP", oi_delta_pct, cfg.oi_change_threshold_pct,
                     vol_ratio, cfg.vol_surge_ratio, funding_pct,
@@ -770,24 +816,46 @@ def main() -> None:
                 f"• 时间：{utc_str}"
             )
             # 0) 报警层噪音过滤：逆大周期 / 中继回撤 的急涨急跌，不再推送 Telegram 提醒（只打印控制台）
+            _is_pump_dir = hit["direction"] == "PUMP"
+            _launch = hit.get("launch_breakout") if _is_pump_dir else hit.get("launch_breakout_short")
+            _impulse = hit.get("impulse_long") if _is_pump_dir else hit.get("impulse_short")
+            _aligned = hit.get("ma_bull") if _is_pump_dir else hit.get("ma_bear")
+            # D) 趋势中继放宽量比（已均线排列 + OI 增仓 + 量比≥TREND_VOL_RATIO）
+            trend_relax = bool(
+                ENABLE_TREND_VOL_RELAX and _aligned
+                and hit.get("oi_delta_pct", 0.0) >= max(hit.get("oi_threshold", 1.0), OI_MIN_INCREASE_PCT)
+                and hit.get("vol_ratio", 0.0) >= TREND_VOL_RATIO
+            )
+            # C+E) 止损后趋势未破再入：同向止损出局 + 仍均线排列 + 回踩 EMA21 附近
+            reentry_relax = False
+            if ENABLE_REENTRY and _aligned:
+                try:
+                    _stopped = trader.was_recently_stopped(hit["symbol"], hit["direction"], REENTRY_WINDOW_SECONDS)
+                except Exception:
+                    _stopped = False
+                if _stopped:
+                    _ema21_hit = hit.get("ema21") or 0.0
+                    _near_ema = True
+                    if ENABLE_PULLBACK_EMA_ENTRY and _ema21_hit > 0:
+                        _near_ema = abs(hit["price"] - _ema21_hit) / _ema21_hit * 100.0 <= PULLBACK_EMA_TOL_PCT
+                    if _near_ema:
+                        reentry_relax = True
+            # 暴力启动豁免 或 止损后再入（趋势未破）：放过逆大周期/回撤/结构拦截
+            impulse_override = bool(ENABLE_IMPULSE_OVERRIDE and (_impulse or reentry_relax))
+
             ctx = None
             if TREND_FILTER:
                 ctx = fetch_market_context(tg_client, hit["symbol"])
                 hit["_ctx"] = ctx  # 供后面开仓过滤复用，避免重复拉 1h 数据
-                is_pump = hit["direction"] == "PUMP"
-                # 暴力启动豁免（无横盘直接暴力拉/泻）：放过逆大周期/回撤/结构拦截
-                impulse_override = bool(ENABLE_IMPULSE_OVERRIDE and (
-                    (is_pump and hit.get("impulse_long")) or ((not is_pump) and hit.get("impulse_short"))
-                ))
-                if TREND_REQUIRE_ALIGN and not impulse_override:
-                    align_ok = ctx["bullish"] if is_pump else ctx["bearish"]
+                if TREND_REQUIRE_ALIGN and not impulse_override and not trend_relax:
+                    align_ok = ctx["bullish"] if _is_pump_dir else ctx["bearish"]
                     if not align_ok:
-                        print(f"[静默噪音] {hit['symbol']} 大周期未形成{'多头' if is_pump else '空头'}排列，跳过报警")
+                        print(f"[静默噪音] {hit['symbol']} 大周期未形成{'多头' if _is_pump_dir else '空头'}排列，跳过报警")
                         continue
-                if is_pump and ctx["drawdown_pct"] >= DRAWDOWN_PCT and not impulse_override:
+                if _is_pump_dir and ctx["drawdown_pct"] >= DRAWDOWN_PCT and not impulse_override and not trend_relax:
                     print(f"[静默噪音] {hit['symbol']} 近期自高点已跌 {ctx['drawdown_pct']:.1f}% (≥{DRAWDOWN_PCT}%)，急涨疑似中继死猫跳，跳过报警")
                     continue
-                if (not is_pump) and ctx["runup_pct"] >= RUNUP_PCT and not impulse_override:
+                if (not _is_pump_dir) and ctx["runup_pct"] >= RUNUP_PCT and not impulse_override and not trend_relax:
                     print(f"[静默噪音] {hit['symbol']} 近期自低点已涨 {ctx['runup_pct']:.1f}% (≥{RUNUP_PCT}%)，急跌疑似中继回吐，跳过报警")
                     continue
 
@@ -801,48 +869,43 @@ def main() -> None:
             if hit.get("body_ratio", 1.0) < BODY_RATIO_MIN:
                 print(f"[跳过开仓] {hit['symbol']} 触发K线实体占比过低 {hit.get('body_ratio', 0):.2f} < {BODY_RATIO_MIN}（疑似影线诱多/诱空）")
                 continue
-            if not is_strong_signal(hit):
+
+            # A) 启动放量豁免 OI 门槛：放量+大实体+站上/下均线群即为启动，OI 可滞后
+            launch_oi_override = bool(ENABLE_LAUNCH_OI_OVERRIDE and (_launch or _impulse))
+            if not (is_strong_signal(hit) or launch_oi_override or trend_relax or reentry_relax):
                 print(f"[跳过开仓] {hit['symbol']} 非强信号（量比 {hit['vol_ratio']:.2f}x / OI {hit['oi_delta_pct']:+.2f}%）")
                 continue
-            # 暴力启动豁免（无横盘直接暴力拉/泻）：放过逆大周期/回撤/结构拦截
-            _is_pump_dir = hit["direction"] == "PUMP"
-            impulse_override = bool(ENABLE_IMPULSE_OVERRIDE and (
-                (_is_pump_dir and hit.get("impulse_long")) or ((not _is_pump_dir) and hit.get("impulse_short"))
-            ))
             if TREND_FILTER:
-                is_pump = hit["direction"] == "PUMP"
                 ctx = hit.get("_ctx") or fetch_market_context(tg_client, hit["symbol"])
-                if TREND_REQUIRE_ALIGN and not impulse_override:
-                    align_ok = ctx["bullish"] if is_pump else ctx["bearish"]
+                if TREND_REQUIRE_ALIGN and not impulse_override and not trend_relax:
+                    align_ok = ctx["bullish"] if _is_pump_dir else ctx["bearish"]
                     if not align_ok:
-                        print(f"[跳过开仓] {hit['symbol']} 大周期未形成{'多头' if is_pump else '空头'}排列（EMA20/EMA50）")
+                        print(f"[跳过开仓] {hit['symbol']} 大周期未形成{'多头' if _is_pump_dir else '空头'}排列（EMA20/EMA50）")
                         continue
                 # 前期急速反向惩罚：刚经历急跌屏蔽做多、刚经历急涨屏蔽做空（过滤死猫跳/中继回抽）
-                if is_pump and ctx["drawdown_pct"] >= DRAWDOWN_PCT and not impulse_override:
+                if _is_pump_dir and ctx["drawdown_pct"] >= DRAWDOWN_PCT and not impulse_override:
                     print(f"[跳过开仓] {hit['symbol']} 近期自高点已跌 {ctx['drawdown_pct']:.1f}% (≥{DRAWDOWN_PCT}%)，急涨疑似中继死猫跳，屏蔽做多")
                     continue
-                if (not is_pump) and ctx["runup_pct"] >= RUNUP_PCT and not impulse_override:
+                if (not _is_pump_dir) and ctx["runup_pct"] >= RUNUP_PCT and not impulse_override:
                     print(f"[跳过开仓] {hit['symbol']} 近期自低点已涨 {ctx['runup_pct']:.1f}% (≥{RUNUP_PCT}%)，急跌疑似中继回吐，屏蔽做空")
                     continue
 
             # 结构与均线启动过滤（逆结构拦截 / 多均线启动确认，含空头对称与暴力穿越通道）
             if ENABLE_STRUCTURE_FILTER:
-                if _is_pump_dir and hit.get("down_structure") and not impulse_override:
+                if _is_pump_dir and hit.get("down_structure") and not impulse_override and not trend_relax:
                     print(f"[跳过开仓] {hit['symbol']} 形成下跌结构(LH/LL)，拦截做多")
                     continue
-                if (not _is_pump_dir) and hit.get("up_structure") and not impulse_override:
+                if (not _is_pump_dir) and hit.get("up_structure") and not impulse_override and not trend_relax:
                     print(f"[跳过开仓] {hit['symbol']} 形成上涨结构(HH/HL)，拦截做空")
                     continue
             if ENABLE_MA_CONFIRM:
                 if _is_pump_dir:
-                    launch_ok = (hit.get("ma_bull")
-                                 or (ENABLE_LAUNCH_DUAL and (hit.get("launch_breakout") or hit.get("impulse_long"))))
+                    launch_ok = (_aligned or (ENABLE_LAUNCH_DUAL and (_launch or _impulse)))
                     if not launch_ok:
                         print(f"[跳过开仓] {hit['symbol']} 非多头排列且非启动突破（粘合度{hit.get('ma_squeeze_pct', 9):.2f}% MACD多={hit.get('macd_bull')} 暴力多={hit.get('impulse_long')}），拦截做多")
                         continue
                 else:
-                    launch_ok = (hit.get("ma_bear")
-                                 or (ENABLE_LAUNCH_DUAL and (hit.get("launch_breakout_short") or hit.get("impulse_short"))))
+                    launch_ok = (_aligned or (ENABLE_LAUNCH_DUAL and (_launch or _impulse)))
                     if not launch_ok:
                         print(f"[跳过开仓] {hit['symbol']} 非空头排列且非启动跌破（粘合度{hit.get('ma_squeeze_pct', 9):.2f}% MACD空={hit.get('macd_bear')} 暴力空={hit.get('impulse_short')}），拦截做空")
                         continue
