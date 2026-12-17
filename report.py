@@ -92,6 +92,22 @@ def main() -> None:
     print(f"平均盈利 : {avg_win:+.2f}   平均亏损: {avg_loss:+.2f}   期望值/笔: {expectancy:+.2f}")
     print(f"单笔最大盈利: {best:+.2f}   单笔最大亏损: {worst:+.2f}")
     print(f"最大回撤 : {max_dd_pct:.2f}%  (约 -{max_dd_usdt:.2f} USDT)")
+
+    # 滚仓统计
+    rolled = [h for h in history if (h.get("add_count") or 0) > 0]
+    rn = len(rolled)
+    if rn > 0:
+        rpnls = [float(h.get("pnl_usdt") or 0.0) for h in rolled]
+        rwins = sum(1 for x in rpnls if x > 0)
+        rwins_rate = rwins / rn * 100.0
+        rgross = sum(x for x in rpnls if x > 0)
+        rloss = -sum(x for x in rpnls if x < 0)
+        rpf = (rgross / rloss) if rloss > 0 else float("inf")
+        rpf_str = f"{rpf:.2f}" if rpf != float("inf") else "∞"
+        print(f"滚仓笔数 : {rn} 笔 (胜 {rwins} / 负 {rn - rwins})")
+        print(f"滚仓胜率 : {rwins_rate:.1f}%  盈亏比 {rpf_str}  (盈利 {rgross:+.2f} / 亏损 {rloss:+.2f})")
+    else:
+        print(f"滚仓笔数 : 0 笔")
     print()
     print("—— 按方向 ——")
     for direction in ("LONG", "SHORT"):
@@ -114,7 +130,7 @@ def main() -> None:
     print()
 
     print("—— 逐笔明细 (按时间顺序) ——")
-    print(f"  {'平仓时间':21s}{'币种':16s}{'方向':6s}{'原因':11s}{'盈亏':>9s}{'盈亏%':>8s}")
+    print(f"  {'平仓时间':21s}{'币种':16s}{'方向':6s}{'原因':11s}{'盈亏':>9s}{'盈亏%':>8s}{'滚仓':>6s}")
     for h in history:
         et = (h.get("exit_time") or "")[:19]
         sym = h.get("symbol", "")
@@ -122,7 +138,9 @@ def main() -> None:
         reason = REASON_LABEL.get(h.get("close_reason", ""), h.get("close_reason", ""))
         pnl = float(h.get("pnl_usdt") or 0.0)
         pct = float(h.get("pnl_pct") or 0.0)
-        print(f"  {et:21s}{sym:16s}{dirn:6s}{reason:11s}{pnl:+9.2f}{pct:+8.2f}")
+        ac = int(h.get("add_count") or 0)
+        roll_tag = f"+{ac}仓" if ac > 0 else "-"
+        print(f"  {et:21s}{sym:16s}{dirn:6s}{reason:11s}{pnl:+9.2f}{pct:+8.2f}{roll_tag:>6s}")
     print()
 
     hist_sum = sum(pnls)
