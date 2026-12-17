@@ -65,6 +65,14 @@ ENABLE_STRUCTURE_FILTER = _env_bool("ENABLE_STRUCTURE_FILTER", "true")  # 逆结
 STRUCT_SWING_N = int(os.getenv("STRUCT_SWING_N", "3"))                  # swing 识别回看根数
 ENABLE_MA_CONFIRM = _env_bool("ENABLE_MA_CONFIRM", "true")              # 5m 多均线启动确认
 
+# ---- 快速上涨启动识别（压缩蓄势 + 放量突破 + MACD）----
+ENABLE_LAUNCH_DUAL = _env_bool("ENABLE_LAUNCH_DUAL", "true")   # PUMP 双通道（已多头排列 OR 压缩突破）
+MA_SQUEEZE_PCT = float(os.getenv("MA_SQUEEZE_PCT", "1.0"))     # 均线粘合度阈值(%)
+SQUEEZE_LOOKBACK = int(os.getenv("SQUEEZE_LOOKBACK", "30"))    # 压缩窗口根数(5m)
+SQUEEZE_RANGE_PCT = float(os.getenv("SQUEEZE_RANGE_PCT", "3.0"))  # 压缩窗口振幅上限(%)
+BREAKOUT_VOL_RATIO = float(os.getenv("BREAKOUT_VOL_RATIO", "2.5"))  # 突破放量量比
+ENABLE_MACD_CONFIRM = _env_bool("ENABLE_MACD_CONFIRM", "true")  # MACD 动量确认
+
 # ---- 监控范围 ----
 SCAN_ALL = _env_bool("SCAN_ALL", "true")                   # 全市场扫描（所有可交易 USDT 永续）
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))  # 24h成交额下限(USDT)，0=不过滤
@@ -239,6 +247,29 @@ def _ema(values: list[float], period: int) -> float:
     for v in values[1:]:
         ema = v * k + ema * (1 - k)
     return ema
+
+
+def _ema_series(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    k = 2.0 / (period + 1)
+    out: list[float] = []
+    ema = values[0]
+    for i, v in enumerate(values):
+        ema = v if i == 0 else v * k + ema * (1 - k)
+        out.append(ema)
+    return out
+
+
+def _macd_hist(closes: list[float]) -> list[float]:
+    """MACD(12,26,9) 柱状体序列。"""
+    if len(closes) < 26:
+        return [0.0] * len(closes)
+    e12 = _ema_series(closes, 12)
+    e26 = _ema_series(closes, 26)
+    macd = [a - b for a, b in zip(e12, e26)]
+    sig = _ema_series(macd, 9)
+    return [m - s for m, s in zip(macd, sig)]
 
 
 def detect_structure(klines: list, n: int = 3) -> dict:
@@ -423,6 +454,53 @@ def inspect_symbol(
         ma_bull = ema9 > ema21 > ema50 and last_close > ema9
         ma_bear = ema9 < ema21 < ema50 and last_close < ema9
 
+        # 压缩蓄势 + 放量突破 + MACD 启动识别（PUMP 双通道之"压缩突破"）
+        launch_info = {
+            "launch_breakout": False, "ma_squeeze_pct": 99.0, "squeeze_range_pct": 99.0,
+            "vol_squeeze": False, "macd_bull": False, "breakout": False, "ma_golden": False,
+        }
+        try:
+            e9s = _ema_series(closes, 9)
+            e21s = _ema_series(closes, 21)
+            e50s = _ema_series(closes, 50)
+            pre = klines[-(SQUEEZE_LOOKBACK + 1):-1] if len(klines) > SQUEEZE_LOOKBACK + 1 else klines[:-1]
+            pre_closes = [float(k[4]) for k in pre]
+            pre_highs = [float(k[2]) for k in pre]
+            pre_lows = [float(k[3]) for k in pre]
+            pre_vols = [float(k[5]) for k in pre]
+            pre_close = pre_closes[-1] if pre_closes else last_close
+            idx = len(closes) - 2
+            if idx >= 0 and pre_close > 0:
+                mv = [e9s[idx], e21s[idx], e50s[idx]]
+                ma_squeeze = (max(mv) - min(mv)) / pre_close * 100.0
+                squeeze_range = (max(pre_highs) - min(pre_lows)) / pre_close * 100.0
+            else:
+                ma_squeeze = 99.0
+                squeeze_range = 99.0
+            long_avg_vol = sum(float(k[5]) for k in klines) / len(klines) if klines else 0.0
+            pre_avg_vol = sum(pre_vols) / len(pre_vols) if pre_vols else 0.0
+            vol_squeeze = long_avg_vol > 0 and pre_avg_vol < long_avg_vol * 0.8
+            squeezed = (ma_squeeze <= MA_SQUEEZE_PCT and squeeze_range <= SQUEEZE_RANGE_PCT)
+            breakout = (pre_highs and last_close > max(pre_highs) and vol_ratio >= BREAKOUT_VOL_RATIO)
+            hist = _macd_hist(closes)
+            hist_now = hist[-1]
+            hist_prev = hist[-2] if len(hist) >= 2 else hist_now
+            macd_bull = hist_now > 0 and hist_now > hist_prev
+            ma_golden = e9s[-1] > e21s[-1]
+            macd_ok = macd_bull if ENABLE_MACD_CONFIRM else True
+            launch_breakout = bool(squeezed and breakout and ma_golden and macd_ok)
+            launch_info = {
+                "launch_breakout": launch_breakout,
+                "ma_squeeze_pct": ma_squeeze,
+                "squeeze_range_pct": squeeze_range,
+                "vol_squeeze": vol_squeeze,
+                "macd_bull": macd_bull,
+                "breakout": breakout,
+                "ma_golden": ma_golden,
+            }
+        except Exception:
+            pass
+
         # 摆动结构 HH/HL / LH/LL
         structure = detect_structure(klines, STRUCT_SWING_N)
 
@@ -471,6 +549,9 @@ def inspect_symbol(
                 "body_ratio": body_ratio,
                 "ma_bull": ma_bull,
                 "ma_bear": ma_bear,
+                "launch_breakout": launch_info["launch_breakout"],
+                "ma_squeeze_pct": launch_info["ma_squeeze_pct"],
+                "macd_bull": launch_info["macd_bull"],
                 "up_structure": structure["up_structure"],
                 "down_structure": structure["down_structure"],
                 "oi_threshold": cfg.oi_change_threshold_pct,
@@ -704,12 +785,15 @@ def main() -> None:
                     print(f"[跳过开仓] {hit['symbol']} 形成上涨结构(HH/HL)，拦截做空")
                     continue
             if ENABLE_MA_CONFIRM:
-                if hit["direction"] == "PUMP" and not hit.get("ma_bull"):
-                    print(f"[跳过开仓] {hit['symbol']} 未形成5m多头均线排列(EMA9>EMA21>EMA50且价站上)，拦截做多")
-                    continue
-                if hit["direction"] == "DUMP" and not hit.get("ma_bear"):
-                    print(f"[跳过开仓] {hit['symbol']} 未形成5m空头均线排列(EMA9<EMA21<EMA50且价站下)，拦截做空")
-                    continue
+                if hit["direction"] == "PUMP":
+                    launch_ok = hit.get("ma_bull") or (ENABLE_LAUNCH_DUAL and hit.get("launch_breakout"))
+                    if not launch_ok:
+                        print(f"[跳过开仓] {hit['symbol']} 非多头排列且非压缩突破启动（粘合度{hit.get('ma_squeeze_pct', 9):.2f}% MACD多={hit.get('macd_bull')}），拦截做多")
+                        continue
+                elif hit["direction"] == "DUMP":
+                    if not hit.get("ma_bear"):
+                        print(f"[跳过开仓] {hit['symbol']} 未形成5m空头均线排列(EMA9<EMA21<EMA50且价站下)，拦截做空")
+                        continue
 
             # 4) 记录模拟开仓（多币种分散 + 反向冷却）
             opened = trader.open_position(

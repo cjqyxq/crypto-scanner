@@ -91,6 +91,12 @@ cp .env.example .env     # Linux/macOS
 | `ENABLE_STRUCTURE_FILTER` | 逆摆动结构(HH/HL、LH/LL)拦截 | `true` |
 | `STRUCT_SWING_N` | 摆动点识别回看根数 | `3` |
 | `ENABLE_MA_CONFIRM` | 5m 多均线排列启动确认 | `true` |
+| `ENABLE_LAUNCH_DUAL` | PUMP 双通道（已多头排列 OR 压缩突破） | `true` |
+| `MA_SQUEEZE_PCT` | 均线粘合度阈值(%) | `1.0` |
+| `SQUEEZE_LOOKBACK` | 压缩窗口根数(5m) | `30` |
+| `SQUEEZE_RANGE_PCT` | 压缩窗口振幅上限(%) | `3.0` |
+| `BREAKOUT_VOL_RATIO` | 突破放量量比 | `2.5` |
+| `ENABLE_MACD_CONFIRM` | MACD 动量确认 | `true` |
 | `MAX_OPEN_POSITIONS` | 同时最多持仓数（多币种分散） | `3` |
 | `REVERSE_COOLDOWN_SECONDS` | 同币种反向开仓冷却秒数 | `1800` |
 | `SCAN_ALL` | 全市场扫描所有可交易 USDT 永续（覆盖新币） | `true` |
@@ -194,7 +200,7 @@ $env:SCAN_MODE="dump"; python scanner.py
 
 ### 1. 启动识别（5m 开仓）
 - 放量 + 实体放大（`STRONG_VOL_RATIO`、`BODY_RATIO_MIN`）
-- **多均线确认**：做多要求 `EMA9 > EMA21 > EMA50` 且价格站上；做空相反（`ENABLE_MA_CONFIRM`）
+- **多均线启动（双通道，PUMP）**：做多满足任一即可——①已多头排列 `EMA9>EMA21>EMA50` 且价站上；②**压缩突破**：均线粘合(≤`MA_SQUEEZE_PCT`) + 放量突破(量比≥`BREAKOUT_VOL_RATIO`) + MA9上穿MA20 + MACD柱翻多放大（`ENABLE_LAUNCH_DUAL`、`ENABLE_MACD_CONFIRM`）。后者专抓"长期横盘均线粘合后突然放量拉升"的启动第一波（NOT/EDEN 类）。
 - 大周期趋势同向（`TREND_FILTER`，1h EMA20/EMA50）
 
 ### 2. 结构确认（摆动结构 HH/HL / LH/LL）
